@@ -2,22 +2,14 @@
 
 Estado experimental. El cliente iOS aún requiere compilación en Xcode y prueba en un iPhone. Usar exclusivamente las demos en un perfil y dispositivo de pruebas. Mantener los respaldos personales fuera de estas carpetas y de las pruebas. No hace falta montar, convertir, importar ni restaurar una copia.
 
-## Aplicar localmente
+## Versión de prueba
 
-Partir de una copia limpia de NikaView. Desde su raíz, con el parche al lado del repositorio, ejecutar en terminal.
-
-    git switch -c feature/takopi-remote-vault 9d4337ed854cdd820afdc3b7858f797ed0fdbedf
-    git apply --check ../Takopi-Remote-Vault.patch
-    git apply --index ../Takopi-Remote-Vault.patch
-    git diff --cached --check
-    git diff --cached --stat
-
-El ZIP incluye los archivos completos modificados en codigo/ para revisión. Basta aplicar el parche una vez. No copiar el resto del ZIP al árbol del proyecto. No se necesita push, Actions ni distribución remota.
+Usar la rama feature/takopi-remote-vault del proyecto Takopi-Explorer-ios. El EXE 0.12.22 sigue hablando el mismo protocolo. Para desbloquear colecciones .sec se requiere la app iOS actualizada. La validación física de la revisión sigue pendiente.
 
 ## Prueba con Windows e iPhone
 
-1. Extraer el ZIP en un directorio de trabajo nuevo y local. Usar demos/v1 y demos/legacy. Cada carpeta contiene un respaldo v1 cifrado ficticio con el directorio virtual Prueba, nota.txt, foto.png, prueba.mp4 (patrón sintético H.264 de 24 s) y rangos.bin. La contraseña **solo-fixture** corresponde únicamente a las demos. Legacy omite los hashes de trama del índice.
-2. Desde PowerShell en la raíz del proyecto parcheado, instalar Python 3.10 o posterior con Tk y preparar un entorno separado. Para regenerar las demos opcionalmente, instalar FFmpeg con libx264 y ejecutar el último comando. Siempre crea un directorio nuevo.
+1. Usar el directorio nuevo generado en el paso 2 con las carpetas v1 y legacy. Cada carpeta contiene un respaldo v1 cifrado ficticio con el directorio virtual Prueba, nota.txt, foto.png, prueba.mp4 (patrón sintético H.264 de 24 s) y rangos.bin. La contraseña **solo-fixture** corresponde únicamente a las demos. Legacy omite los hashes de trama del índice.
+2. Desde PowerShell en la raíz del proyecto parcheado, instalar Python 3.10 o posterior con Tk y preparar un entorno separado. Para generar las demos, instalar FFmpeg con libx264 y ejecutar el último comando. Siempre crea un directorio nuevo.
 
         py -m venv .venv
         .\.venv\Scripts\python.exe -m pip install cryptography "qrcode[pil]" zxing-cpp
@@ -35,11 +27,11 @@ El ZIP incluye los archivos completos modificados en codigo/ para revisión. Bas
 
 4. En un Mac de desarrollo, desde otra copia limpia con el mismo parche, ejecutar el autotest nativo en una carpeta temporal. Después abrir SolidSecViewer.xcodeproj, seleccionar un equipo de firma de pruebas y un iPhone compatible con VisionKit DataScanner e iOS 16 o superior. Ejecutar en Debug. Usar un dispositivo de pruebas sin Takopi ni bóveda personal para evitar reemplazar una instalación. No cambiar la firma de producción ni desinstalar la app personal.
 
-        xcrun swiftc -swift-version 5 -parse-as-library SolidSecViewer/PrivateVaultCrypto.swift SolidSecViewer/NikaidoTransferJournal.swift scripts/SelfTest/PrivateVaultSelfTestMain.swift -framework CryptoKit -framework Security -o "$TMPDIR/takopi-selftest"
+        xcrun swiftc -swift-version 5 -parse-as-library SolidSecViewer/PrivateVaultModel.swift SolidSecViewer/RemoteSec.swift SolidSecViewer/PrivateVaultCrypto.swift SolidSecViewer/SecCollectionCrypto.swift SolidSecViewer/NikaidoTransferJournal.swift scripts/SelfTest/PrivateVaultSelfTestMain.swift -framework CryptoKit -framework Security -o "$TMPDIR/takopi-selftest"
         "$TMPDIR/takopi-selftest"
 
 5. Conectar a Wi-Fi privada de confianza. El PC puede usar Ethernet en la misma LAN. Se requieren IPv4 RFC1918 y los mismos tres primeros octetos. Desactivar aislamiento de clientes únicamente en una red de laboratorio propia. En Windows habilitar solo el perfil de red privada para el proceso si el firewall pregunta. No crear reglas públicas, túneles, reenvíos ni abrir el router.
-6. Ejecutar el script actualizado, con remote_vault.py a su lado. Los ejecutables anteriores carecen de este modo.
+6. Ejecutar el EXE 0.12.22 o el script con remote_vault.py a su lado.
 
         .\.venv\Scripts\python.exe tools\TakopiPCBridge\takopi_pc_bridge.py
 
@@ -66,6 +58,19 @@ El ZIP incluye los archivos completos modificados en codigo/ para revisión. Bas
 
 ## Colecciones .sec dentro de Remote Vault
 
-En el iPhone, abrir primero el Vault con su contraseña y tocar una carpeta .sec reconocida. El segundo formulario requiere la contraseña original de esa colección; no se reutiliza ni se guarda la contraseña principal. El lector comprueba el marcador .key y descifra los nombres en memoria. El contenido se descifra en dos capas: primero AES-GCM del Vault, verificando el orden de las tramas, después el formato .sec original. Las fotos y textos usan la misma vista previa acotada; los videos solicitan rangos mediante AVFoundation. Si el índice antiguo conserva SHA-256 del archivo, pero no hashes por trama, se verifica el archivo seleccionado completo una vez sin escribirlo a disco y después se admiten rangos. Sin hash autenticado, se rechaza.
+Desde la raíz del proyecto, con las dependencias del paso 2, probar el contrato y el cliente de referencia TLS en loopback. Para las demos también se necesita FFmpeg con libx264.
 
-Prueba física con una colección ficticia: contraseña incorrecta, correcta, listar nombres, abrir imagen/texto, reproducir y avanzar/retroceder video, salir y verificar que vuelve a pedir la contraseña .sec, desconectar PC, bloquear iPhone. Comparar SHA-256 antes/después de cada archivo en Windows. No importar, restaurar, convertir ni modificar la colección real. No hay cambios de protocolo de PC Bridge; el EXE 0.12.22 sigue siendo compatible. El cifrado .sec histórico usa CTR y no autentica por sí mismo; la integridad proviene del índice autenticado y las tramas exteriores del Vault. No se promete borrar de inmediato todas las copias en RAM de iOS ni se impide capturar una pantalla mientras está desbloqueada.
+    .\.venv\Scripts\python.exe scripts\ci\test_remote_sec_contract.py
+    .\.venv\Scripts\python.exe scripts\ci\test_remote_sec_tls.py -v
+    .\.venv\Scripts\python.exe scripts\ci\test_remote_sec_tls.py --demo
+
+1. Repetir los pasos 3 a 8 usando el nuevo directorio Takopi-sec-demo-… y su subcarpeta v1. La primera contraseña ficticia sigue siendo **solo-fixture**. Al tocar Prueba.sec, probar una clave equivocada. No deben aparecer nombres, miniaturas ni reproductor. La segunda contraseña ficticia es **synthetic-inner-only**. Escribir ambas solo en el iPhone.
+2. Abrir Fotos, muestra.png y nota.txt. Deben aparecer una imagen morada y el texto Takopi SEC. Reproducir private.mp4 y saltar entre el inicio y el final. Pausar y mantener pulsada la imagen. Verificar que no aparecen opciones de extracción de fotogramas, PiP ni reproducción externa. Comprobar que Atrás detiene la reproducción y que salir de Prueba.sec vuelve a pedir clave.
+3. Repetir con legacy. Cancelar durante el primer recorrido del video. Volver a conectar y completar el recorrido. Medir RAM, archivos temporales y tráfico con Instruments. Probar desconexión, caducidad con contraseña parcial, bloqueo de pantalla, cambio de app y captura solo con estos datos ficticios. La conexión posterior debe empezar limpia, sin reproducción, campos rellenos ni vistas anteriores. Comparar hashes como en el paso 12.
+4. En ambos casos verificar en paralelo que las demos normales del paso 2 se siguen abriendo. El autotest Swift del paso 4 cubre el lector real con posiciones a ambos lados de la cabecera y del límite de trama. El cliente Python de referencia no comprueba el ciclo de vida ni el reproductor de iOS.
+
+Se reconoce el identificador de transferencia o sufijo .sec, incluso en una subcarpeta de la bóveda. Se valida un solo marcador .key de la raíz con cabecera exterior autenticada. Los nombres cifrados se descifran en memoria y se rechazan colisiones, rutas y controles engañosos. Las subcarpetas de la misma colección comparten clave. Si se identifica otra colección independiente, se descarta la clave anterior antes de pedir la siguiente. Atrás desde esa segunda colección vuelve al nivel de la bóveda exterior. No se mantiene una pila de claves.
+
+En .sec el tope de fotos de 16 MiB incluye los 36 bytes de cabecera. El texto admite 1 MiB de contenido. Las imágenes remotas requieren dimensiones válidas de hasta 32 768 px por lado y 64 millones de píxeles en total. Los videos .sec legacy con SHA-256 autenticado se recorren completos antes de la primera reproducción de cada apertura. Se verifica el contenido exterior y se retienen hashes por trama en RAM hasta cerrar el lector. El coste crece con el número de tramas, además de la caché de una trama y los búferes de iOS. Sin hashes de trama ni digest autenticado se rechaza la lectura. La excepción de video legacy solo se aplica a .sec.
+
+La protección de integridad depende de AES-GCM y del índice autenticado exterior. El marcador histórico de cuatro bytes y CTR no proporcionan autenticación independiente. El PC sigue viendo el inventario cifrado, tamaños, rangos y tiempos de acceso. El cliente transmite token e identificadores de rango. Nunca debe enviar contraseñas, nombres descifrados ni contenido abierto. No hay garantía de borrado físico inmediato de copias temporales en RAM. iOS informa de una captura de pantalla después de guardarla. Un equipo comprometido, un QR compartido o una pantalla ya capturada quedan fuera de esta protección.

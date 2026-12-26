@@ -9,24 +9,6 @@ import ImageIO
 import Network
 import Security
 
-private enum RemoteError: LocalizedError {
-    case qr, connection, password, damaged, unsupported, legacy, size, secPassword, secFormat
-
-    var errorDescription: String? {
-        switch self {
-        case .qr: return "Escanea el QR de Remote Vault de una PC en tu red privada."
-        case .connection: return "Conexión cerrada o identidad no válida. Revisa la Wi-Fi, el permiso de red local y genera otro QR."
-        case .password: return "Contraseña incorrecta o configuración dañada."
-        case .damaged: return "El respaldo está incompleto o no se pudo autenticar."
-        case .unsupported: return "Vista previa disponible para fotos, texto UTF-8 y videos compatibles con iOS."
-        case .legacy: return "El índice antiguo no permite verificar este archivo por rangos. Se ha bloqueado su lectura."
-        case .size: return "El archivo supera el límite de vista previa en memoria."
-        case .secPassword: return "Contraseña .sec incorrecta o colección .sec incompatible."
-        case .secFormat: return "La colección .sec contiene archivos o cabeceras incompatibles. No se modificó el respaldo."
-        }
-    }
-}
-
 private struct RemotePair {
     let host: IPv4Address
     let port: NWEndpoint.Port
@@ -251,7 +233,7 @@ private struct RemoteContents {
             // preview. Keep only its frame hashes; never modify the backup/index.
             hashes = try PrivateVaultCrypto.RandomAccessReader.verifiedRemoteFrameHashes(
                 remote: read, encryptedSize: encryptedSize, key: key,
-                size: entry.originalSize, digest: digest)
+                size: entry.originalSize, digest: digest, cancelled: { catalog.wire.expired })
         } else { throw RemoteError.legacy }
         return try PrivateVaultCrypto.RandomAccessReader(remote: read,
             encryptedSize: encryptedSize, key: key,
@@ -279,59 +261,15 @@ private struct RemoteContents {
     }
 
     func unlockSec(_ folder: PrivateVaultEntry, password: String) throws -> RemoteSecCollection {
-        guard folder.isSecCollectionFolder else { throw RemoteError.secFormat }
-        let children = entries.filter { $0.parentID == folder.id }
-        let candidates = children.filter { $0.kind == .file && $0.originalSize == Int64(SecCollectionCrypto.headerSize) }
-        // Prevent a damaged or hostile index from starting unbounded PBKDF2 work.
-        guard !candidates.isEmpty, candidates.count <= 128 else { throw RemoteError.secFormat }
-        var keys: [Data: Data] = [:]
-        defer { keys.removeAll() }
-        var found: (Data, Data, Data)?
-        for entry in candidates {
-            let raw = try boundedOuter(entry, limit: Int64(SecCollectionCrypto.headerSize))
-            guard raw.count == SecCollectionCrypto.headerSize else { throw RemoteError.secFormat }
-            let salt = Data(raw.prefix(16)), iv = Data(raw.dropFirst(16).prefix(16))
-            let header = salt + iv
-            let derived: Data
-            if let previous = keys[header] { derived = previous }
-            else { derived = try SecCollectionCrypto.deriveKey(password: password, salt: salt); keys[header] = derived }
-            guard let encoded = SecCollectionCrypto.decodeBase64URL(entry.name),
-                  let decoded = try? SecCollectionCrypto.aesCTR(encoded, key: derived, iv: iv),
-                  String(data: decoded, encoding: .utf8) == ".key" else { continue }
-            guard case nil = found else { throw RemoteError.secFormat }
-            found = (derived, salt, iv)
-        }
-        guard let (secKey, salt, iv) = found else { throw RemoteError.secPassword }
-        var byParent: [UUID: [PrivateVaultEntry]] = [:]
-        for entry in entries { if let parent = entry.parentID { byParent[parent, default: []].append(entry) } }
-        var pending = [folder.id]
-        var seen = Set<UUID>()
-        var decoded: [UUID: [RemoteSecEntry]] = [:]
-        while let parent = pending.popLast() {
-            guard seen.insert(parent).inserted else { throw RemoteError.secFormat }
-            var members: [RemoteSecEntry] = []
-            for entry in byParent[parent] ?? [] {
-                guard let encoded = SecCollectionCrypto.decodeBase64URL(entry.name),
-                      let bytes = try? SecCollectionCrypto.aesCTR(encoded, key: secKey, iv: iv),
-                      let name = String(data: bytes, encoding: .utf8), !name.isEmpty,
-                      !name.contains("/"), !name.contains("\\"),
-                      name != ".", name != ".." else { throw RemoteError.secFormat }
-                if name == ".key", entry.kind == .file { continue }
-                members.append(RemoteSecEntry(source: entry, name: name))
-                if entry.kind == .folder { pending.append(entry.id) }
-            }
-            decoded[parent] = members.sorted {
-                if $0.source.kind != $1.source.kind { return $0.source.kind == .folder }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
-        }
-        return RemoteSecCollection(folder: folder, key: secKey, salt: salt, iv: iv, children: decoded)
+        try RemoteSecCollection.open(folder: folder, entries: entries, password: password,
+            cancelled: { catalog.wire.expired },
+            marker: { try boundedOuter($0, limit: Int64(SecCollectionCrypto.headerSize)) })
     }
 }
 
 private struct RemoteFileFormat {
     let name: String
-    var ext: String { URL(fileURLWithPath: name).pathExtension.lowercased() }
+    var ext: String { (name as NSString).pathExtension.lowercased() }
     var video: Bool { ["mp4", "mov", "m4v", "mkv", "webm", "avi", "3gp", "ts", "m2ts", "mpg", "mpeg"].contains(ext) }
     var image: Bool { ["jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", "tif", "tiff"].contains(ext) }
     var text: Bool { ["txt", "md", "json", "csv", "log"].contains(ext) }
@@ -339,7 +277,13 @@ private struct RemoteFileFormat {
 
     func render(_ bytes: Data) throws -> RemotePreview {
         if text, let value = String(data: bytes, encoding: .utf8) { return .text(value) }
-        if image, let source = CGImageSourceCreateWithData(bytes as CFData, nil) {
+        let noCache = [kCGImageSourceShouldCache: false] as CFDictionary
+        if image, let source = CGImageSourceCreateWithData(bytes as CFData, noCache) {
+            guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, noCache) as? [CFString: Any],
+                  let width = info[kCGImagePropertyPixelWidth] as? Int,
+                  let height = info[kCGImagePropertyPixelHeight] as? Int,
+                  (1...32768).contains(width), (1...32768).contains(height),
+                  width * height <= 64_000_000 else { throw RemoteError.size }
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 2560]
             if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) { return .image(thumb) }
@@ -348,20 +292,11 @@ private struct RemoteFileFormat {
     }
 }
 
-private struct RemoteSecEntry: Identifiable {
-    let source: PrivateVaultEntry
-    let name: String
-    var id: UUID { source.id }
+private extension RemoteSecEntry {
     var format: RemoteFileFormat { RemoteFileFormat(name: name) }
 }
 
-private struct RemoteSecCollection {
-    let folder: PrivateVaultEntry
-    var key: Data
-    let salt: Data
-    let iv: Data
-    let children: [UUID: [RemoteSecEntry]]
-
+private extension RemoteSecCollection {
     func preview(_ item: RemoteSecEntry, contents: RemoteContents) throws -> RemotePreview {
         let entry = item.source, format = item.format
         let headerSize = Int64(SecCollectionCrypto.headerSize)
@@ -375,48 +310,12 @@ private struct RemoteSecCollection {
         guard entry.originalSize - headerSize <= format.previewLimit else { throw RemoteError.size }
         // Legacy fallback has a hard cap including the .sec header.
         let raw = try contents.boundedOuter(entry, limit: min(format.previewLimit + headerSize, 16_777_216))
-        guard raw.count >= SecCollectionCrypto.headerSize, raw.prefix(32) == salt + iv else { throw RemoteError.secFormat }
-        let bytes = try SecCollectionCrypto.aesCTR(Data(raw.dropFirst(SecCollectionCrypto.headerSize)), key: key, iv: iv)
-        return try format.render(bytes)
+        guard !contents.catalog.wire.expired else { throw RemoteError.connection }
+        return try format.render(plaintext(raw, limit: format.previewLimit))
     }
 }
 
-/// Decrypt inner CTR ranges only after the outer Vault GCM frame has been
-/// authenticated against its ordinal hash. Used by the existing AV loader.
-private final class RemoteSecVideoReader: PrivateVaultVideoRangeReader, @unchecked Sendable {
-    private let outer: PrivateVaultCrypto.RandomAccessReader
-    private var key: Data
-    private var iv: Data
-    private let lock = NSLock()
-    private var closed = false
-    let plaintextSize: Int64
-
-    init(outer: PrivateVaultCrypto.RandomAccessReader, key: Data, salt: Data, iv: Data) throws {
-        let size = Int64(SecCollectionCrypto.headerSize)
-        guard outer.plaintextSize >= size,
-              try outer.read(offset: 0, length: Int(size)).prefix(32) == salt + iv else { throw RemoteError.secFormat }
-        self.outer = outer; self.key = key; self.iv = iv
-        self.plaintextSize = outer.plaintextSize - size
-    }
-
-    func read(offset: Int64, length: Int) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed else { throw RemoteError.connection }
-        guard offset >= 0, length >= 0, offset <= plaintextSize,
-              Int64(length) <= plaintextSize - offset else { throw RemoteError.secFormat }
-        let bytes = try outer.read(offset: offset + Int64(SecCollectionCrypto.headerSize), length: length)
-        return try SecCollectionCrypto.aesCTR(bytes, key: key, iv: iv, streamOffset: offset)
-    }
-
-    func invalidate() {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed else { return }; closed = true
-        key.resetBytes(in: 0..<key.count); key.removeAll()
-        iv.resetBytes(in: 0..<iv.count); iv.removeAll()
-        outer.invalidate()
-    }
-    deinit { invalidate() }
-}
+extension RemoteSecVideoReader: PrivateVaultVideoRangeReader {}
 
 @MainActor
 private final class RemoteBrowser: ObservableObject {
@@ -445,7 +344,7 @@ private final class RemoteBrowser: ObservableObject {
     }
 
     func closeSec() {
-        if let count = secCollection?.key.count { secCollection?.key.resetBytes(in: 0..<count) }
+        secCollection?.clearKey()
         secCollection = nil
         secPending = nil
         secPath.removeAll()
@@ -489,12 +388,16 @@ private final class RemoteBrowser: ObservableObject {
             let result = Result { try work() }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.wire === current else { return }
+                guard !current.expired else {
+                    self.lock(RemoteError.connection.localizedDescription)
+                    return
+                }
                 self.busy = nil
                 switch result {
                 case .success(let value): done(value)
                 case .failure(let error):
                     let problem = error as? RemoteError ?? .damaged
-                    if current.expired || self.catalog == nil || problem == .connection {
+                    if self.catalog == nil || problem == .connection || problem == .damaged {
                         self.lock(problem.localizedDescription)
                     } else {
                         self.notice = problem.localizedDescription
@@ -517,14 +420,14 @@ private final class RemoteBrowser: ObservableObject {
     }
 
     func unlock(_ password: String) {
-        guard let catalog else { return }
+        guard let catalog, contents == nil, busy == nil else { return }
         perform("Autenticando índice en el iPhone…", wire: catalog.wire) {
             try catalog.unlock(password)
         } done: { [weak self] in self?.contents = $0 }
     }
 
     func unlockSec(_ password: String) {
-        guard let contents, let folder = secPending, busy == nil else { return }
+        guard let contents, let folder = secPending, busy == nil, secCollection == nil else { return }
         perform("Desbloqueando colección .sec…", wire: contents.catalog.wire) {
             try contents.unlockSec(folder, password: password)
         } done: { [weak self] collection in
@@ -535,7 +438,8 @@ private final class RemoteBrowser: ObservableObject {
     }
 
     func select(_ entry: PrivateVaultEntry) {
-        guard let contents, busy == nil else { return }
+        guard let contents, busy == nil, preview == nil, secPending == nil,
+              entry.parentID == path.last?.id else { return }
         notice = nil
         if entry.isSecCollectionFolder { closeSec(); secPending = entry; return }
         if entry.kind == .folder { path.append(entry); return }
@@ -543,7 +447,15 @@ private final class RemoteBrowser: ObservableObject {
     }
 
     func selectSec(_ item: RemoteSecEntry) {
-        guard let contents, let collection = secCollection, busy == nil else { return }
+        guard let contents, let collection = secCollection, busy == nil, preview == nil,
+              item.source.parentID == (secPath.last?.id ?? collection.folder.id) else { return }
+        notice = nil
+        if let nested = item.nestedFolder {
+            // Do not keep a stack of unlocked collections or parent keys.
+            closeSec()
+            secPending = nested
+            return
+        }
         if item.source.kind == .folder { secPath.append(item); return }
         openPreview(name: item.name, wire: contents.catalog.wire) {
             try collection.preview(item, contents: contents)
@@ -579,12 +491,37 @@ private final class RemoteBrowser: ObservableObject {
 
 }
 
+// Avoid system extraction menus for paused frames and keep remote media
+// out of Picture in Picture and Now Playing, including during dismissal.
+private struct RemotePlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.allowsPictureInPicturePlayback = false
+        controller.canStartPictureInPictureAutomaticallyFromInline = false
+        controller.updatesNowPlayingInfoCenter = false
+        controller.allowsVideoFrameAnalysis = false
+        controller.player = player
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player { controller.player = player }
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: ()) {
+        controller.player = nil
+    }
+}
+
 struct TakopiRemoteVaultView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @Environment(\.nikaidoAccent) private var accent
     @StateObject private var browser = RemoteBrowser()
     @State private var scanner = false
+    @State private var exiting = false
     @State private var password = ""
     @State private var secPassword = ""
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -599,7 +536,8 @@ struct TakopiRemoteVaultView: View {
                     }
                 } else if let preview = browser.preview {
                     switch preview {
-                    case .video: VideoPlayer(player: browser.playback?.player)
+                    case .video:
+                        if let player = browser.playback?.player { RemotePlayerView(player: player) }
                     case .image(let image):
                         Image(decorative: image, scale: 1).resizable().scaledToFit()
                     case .text(let text):
@@ -643,7 +581,7 @@ struct TakopiRemoteVaultView: View {
         .sheet(isPresented: $scanner) {
             NavigationStack {
                 TakopiPCPairingScanner { code in
-                    guard scanner, phase == .active else { return }
+                    guard scanner, !exiting, phase == .active else { return }
                     scanner = false
                     browser.connect(code)
                 }
@@ -651,10 +589,23 @@ struct TakopiRemoteVaultView: View {
             }
         }
         .onReceive(clock) { _ in browser.poll() }
+        .onReceive(browser.$catalog) { catalog in
+            // Includes internal expiry, disconnects and failed media reads.
+            if catalog == nil { password = ""; secPassword = "" }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nikaidoVaultDidLock)) { _ in
+            // Global privacy lock includes screenshots, recording and protected-data loss.
+            exit()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             exit()
         }
-        .onDisappear { password = ""; secPassword = ""; browser.lock() }
+        .onDisappear {
+            password = ""
+            secPassword = ""
+            scanner = false
+            browser.lock()
+        }
     }
 
     private func listing(_ entries: [PrivateVaultEntry]) -> some View {
@@ -706,7 +657,7 @@ struct TakopiRemoteVaultView: View {
             ForEach(entries) { item in
                 Button { browser.selectSec(item) } label: {
                     HStack {
-                        Image(systemName: item.source.kind == .folder ? "folder.fill" :
+                        Image(systemName: item.nestedFolder != nil ? "lock.fill" : item.source.kind == .folder ? "folder.fill" :
                             item.format.video ? "play.rectangle" : item.format.image ? "photo" : "doc")
                             .foregroundStyle(item.source.kind == .folder ? Color.orange : accent)
                         Text(verbatim: item.name).lineLimit(2).foregroundStyle(.primary)
@@ -717,7 +668,7 @@ struct TakopiRemoteVaultView: View {
                 }
             }
         } footer: {
-            Text("Los videos antiguos se verifican completos antes de permitir la reproducción por rangos; puede tardar en archivos grandes.")
+            Text("Los videos antiguos se verifican completos antes de permitir la reproducción por rangos. Puede tardar en archivos grandes.")
         }
     }
 
@@ -753,7 +704,9 @@ struct TakopiRemoteVaultView: View {
             return
         }
         Task {
-            if await AVCaptureDevice.requestAccess(for: .video), DataScannerViewController.isAvailable {
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            guard !exiting else { return }
+            if allowed, DataScannerViewController.isAvailable {
                 scanner = true
             } else {
                 browser.notice = "Permite el acceso a la cámara en Ajustes y vuelve a intentarlo."
@@ -762,6 +715,8 @@ struct TakopiRemoteVaultView: View {
     }
 
     private func exit() {
+        guard !exiting else { return }
+        exiting = true
         password = ""
         secPassword = ""
         scanner = false

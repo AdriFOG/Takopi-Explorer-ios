@@ -109,9 +109,12 @@ final class PrivateVaultVideoResourceLoader: NSObject, AVAssetResourceLoaderDele
         do {
             try fulfill(loadingRequest)
         } catch {
+            lock.lock()
+            let stopped = invalidated
+            lock.unlock()
             if !loadingRequest.isCancelled {
                 loadingRequest.finishLoading(with: error)
-                remoteFailure?()
+                if !stopped { remoteFailure?() }
             }
         }
     }
@@ -148,7 +151,7 @@ final class PrivateVaultVideoResourceLoader: NSObject, AVAssetResourceLoaderDele
 
         var cursor = max(request.requestedOffset, request.currentOffset)
 
-        guard cursor >= 0 else {
+        guard request.requestedOffset >= 0, cursor >= 0 else {
             throw PrivateVaultVideoError.invalidRange
         }
 
@@ -211,7 +214,9 @@ final class PrivateVaultVideoResourceLoader: NSObject, AVAssetResourceLoaderDele
                 length: Int(take64)
             )
 
-            guard !plaintext.isEmpty else { break }
+            guard plaintext.count == Int(take64) else {
+                throw PrivateVaultVideoError.invalidRange
+            }
 
             lock.lock()
             let stopped = invalidated
