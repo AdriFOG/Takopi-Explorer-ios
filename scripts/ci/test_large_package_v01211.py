@@ -3,11 +3,12 @@
 from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 source = (root / "SolidSecViewer/ExplorerPackageBrowser.swift").read_text()
+archive = (root / "SolidSecViewer/ExplorerArchiveManager.swift").read_text()
 project = (root / "SolidSecViewer.xcodeproj/project.pbxproj").read_text()
 checks = {
     "bounded tail check": "static func verifyZipTail(_ url: URL)" in source and "65_557" in source,
     "readIndex without decompression": "static func readIndex(_ url: URL)" in source and "return Snapshot(entries: entries, details: Details())" in source,
-    "early validation": "try verifyZipTail(url)" in source and "try verifyZipTail(packageURL)" in source,
+    "early validation": "try verifyZipTail(url)" in source and archive.index("try ExplorerPackageArchive.verifyZipTail(archiveURL)") < archive.index("for entry in archive"),
     "entry scan limit": "visited <= maxEntries" in source,
     "visible contents before details": source.index("snapshot = value\n                    loading = false") < source.index("details = info"),
     "details after index": "ExplorerPackageArchive.read(package).details" in source,

@@ -1,6 +1,7 @@
 import SwiftUI
 import ZIPFoundation
 import UIKit
+import Unrar
 
 /// Evita volver a descomprimir los iconos al desplazarse por listas grandes.
 final class ExplorerPackageIconStore {
@@ -35,10 +36,10 @@ final class ExplorerPackageIconStore {
 /// Exploración sin ejecutar ni instalar paquetes. La extracción individual
 /// escribe a un archivo temporal y solo lo publica tras verificarse el ZIP.
 enum ExplorerPackageArchive {
-    static let extensions = Set(["ipa", "apk", "zip"])
+    static let extensions = Set(["ipa", "apk", "zip", "rar"])
     private static let maxEntries = 100_000
     private static let maxSmallFile: UInt64 = 4 * 1024 * 1024
-    private static let maxExportFile: UInt64 = 1024 * 1024 * 1024
+    static let maxExportFile: UInt64 = 1024 * 1024 * 1024
 
     struct Entry: Identifiable, Hashable {
         let path: String
@@ -117,6 +118,25 @@ enum ExplorerPackageArchive {
 
     /// Fase rápida: solo lee el catálogo del ZIP. No infla assets, iconos ni
     /// ejecutables, aunque el IPA mida varios gigabytes.
+    static func readRARIndex(_ url: URL, password: String?) throws -> Snapshot {
+        do {
+            let archive = try Unrar.Archive(fileURL: url, password: password)
+            let index = try ExplorerArchiveManager.rarIndex(archive)
+            let entries = index.map { member in
+                let suffix = member.directory && !member.fileName.hasSuffix("/") ? "/" : ""
+                return Entry(path: member.fileName + suffix, size: member.uncompressedSize,
+                             directory: member.directory)
+            }
+            return Snapshot(entries: entries, details: Details())
+        } catch let error as ExplorerOperationError {
+            throw error
+        } catch {
+            throw ExplorerOperationError.operationFailed(
+                "No se pudo leer el RAR. Comprueba la contraseña, el formato y que la descarga esté completa."
+            )
+        }
+    }
+
     static func readIndex(_ url: URL) throws -> Snapshot {
         try verifyZipTail(url)
         let zip = try ZIPFoundation.Archive(url: url, accessMode: .read)
@@ -260,44 +280,6 @@ enum ExplorerPackageArchive {
         return data
     }
 
-    static func export(
-        path: String, from packageURL: URL, into directory: URL,
-        sourceRoot: URL, destinationRoot: URL
-    ) throws -> URL {
-        try ExplorerFileEngine.ensureInsideRoot(packageURL, root: sourceRoot)
-        try ExplorerFileEngine.ensureInsideRoot(directory, root: destinationRoot)
-        let parts = try validatedComponents(path)
-        try verifyZipTail(packageURL)
-        let zip = try ZIPFoundation.Archive(url: packageURL, accessMode: .read)
-        guard let entry = zip[path], entry.type == .file,
-              entry.uncompressedSize <= maxExportFile else {
-            throw ExplorerOperationError.operationFailed(
-                "No se puede extraer este elemento (carpeta, enlace o más de 1 GB)."
-            )
-        }
-        let fm = FileManager.default
-        let free = (try? fm.attributesOfFileSystem(forPath: directory.path)[.systemFreeSize]
-            as? NSNumber)?.uint64Value ?? 0
-        if free > 0 && free < entry.uncompressedSize {
-            throw ExplorerOperationError.operationFailed("No hay espacio para extraer el archivo.")
-        }
-        let temporary = directory.appendingPathComponent(
-            ".takopi-package-" + UUID().uuidString, isDirectory: false
-        )
-        try ExplorerFileEngine.ensureInsideRoot(temporary, root: destinationRoot)
-        defer { try? fm.removeItem(at: temporary) }
-        // Una ruta interna puede contener carpetas; solo se exporta su archivo final.
-        let destinationName = parts.last ?? "extraido"
-        let requested = directory.appendingPathComponent(destinationName)
-        try ExplorerFileEngine.ensureInsideRoot(requested, root: destinationRoot)
-        let destination = fm.fileExists(atPath: requested.path)
-            ? ExplorerFileEngine.uniqueDestination(for: requested, in: directory)
-            : requested
-        try ExplorerFileEngine.ensureInsideRoot(destination, root: destinationRoot)
-        _ = try zip.extract(entry, to: temporary)
-        try fm.moveItem(at: temporary, to: destination)
-        return destination
-    }
 }
 
 struct ExplorerPackageTarget: Identifiable {
@@ -312,29 +294,40 @@ struct ExplorerPackageTarget: Identifiable {
 
 struct ExplorerPackageBrowserView: View {
     let target: ExplorerPackageTarget
-    let onExtracted: () -> Void
+    let onExtract: (String?, URL, URL, String?) -> Void
+
+    private var isRAR: Bool { target.url.pathExtension.lowercased() == "rar" }
+    @State private var password = ""
+    @State private var attempt = 0
+    @State private var visible: [ExplorerPackageArchive.Entry] = []
+    private struct Filter: Equatable {
+        let path: String
+        let search: String
+        let loaded: Bool
+        let attempt: Int
+    }
 
     @Environment(\.dismiss) private var dismiss
     @State private var snapshot: ExplorerPackageArchive.Snapshot?
     @State private var path = ""
     @State private var search = ""
+    @State private var showingMember = false
     @State private var selected: ExplorerPackageArchive.Entry?
     @State private var loading = true
     @State private var loadingDetails = false
     @State private var details: ExplorerPackageArchive.Details?
-    @State private var exporting = false
     @State private var message: String?
     @State private var failed = false
     @State private var showBloomBoxHandoff = false
 
-    private var visible: [ExplorerPackageArchive.Entry] {
-        guard let snapshot else { return [] }
-        let filtered = snapshot.entries.filter { entry in
-            search.isEmpty || entry.path.localizedCaseInsensitiveContains(search)
+    private nonisolated static func children(
+        _ entries: [ExplorerPackageArchive.Entry], path: String, search: String
+    ) -> [ExplorerPackageArchive.Entry] {
+        if !search.isEmpty {
+            return Array(entries.lazy.filter { $0.path.localizedCaseInsensitiveContains(search) }.prefix(300))
         }
-        if !search.isEmpty { return Array(filtered.prefix(300)) }
         var children: [String: ExplorerPackageArchive.Entry] = [:]
-        for entry in filtered {
+        for entry in entries {
             guard entry.path.hasPrefix(path) else { continue }
             let rest = String(entry.path.dropFirst(path.count))
             let pieces = rest.split(separator: "/")
@@ -369,6 +362,26 @@ struct ExplorerPackageBrowserView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                if isRAR {
+                    Section("RAR") {
+                        SecureField("Contraseña opcional", text: $password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if failed {
+                            Button("Volver a leer el índice") { attempt += 1 }
+                        }
+                        Text("El índice muestra nombres y tamaños. Los datos se comprueban al extraer.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if snapshot != nil {
+                    Section {
+                        Button("Extraer todo en esta carpeta") { export(nil, toOther: false) }
+                        if target.otherDirectory != nil && target.otherRoot != nil {
+                            Button("Extraer todo al otro panel") { export(nil, toOther: true) }
+                        }
+                    }
+                }
                 if let details {
                     Section {
                         HStack(spacing: 12) {
@@ -397,6 +410,7 @@ struct ExplorerPackageBrowserView: View {
                 }
                 if !path.isEmpty && search.isEmpty {
                     Button {
+                        visible = []
                         let parts = path.split(separator: "/").dropLast()
                         path = parts.isEmpty ? "" : parts.joined(separator: "/") + "/"
                     } label: {
@@ -416,16 +430,18 @@ struct ExplorerPackageBrowserView: View {
                 Section(path.isEmpty ? "Contenido" : path) {
                     if loading {
                         ProgressView("Leyendo índice del paquete…")
-                    } else if visible.isEmpty {
+                    } else if !failed && visible.isEmpty {
                         Text("No hay archivos en esta ubicación.").foregroundStyle(.secondary)
                     }
                     ForEach(visible) { entry in
                         Button {
                             if entry.directory {
+                                visible = []
                                 path = entry.path
                                 search = ""
                             } else {
                                 selected = entry
+                                showingMember = true
                             }
                         } label: {
                             HStack {
@@ -446,7 +462,6 @@ struct ExplorerPackageBrowserView: View {
                             }
                             .foregroundStyle(.primary)
                         }
-                        .disabled(exporting)
                     }
                 }
             }
@@ -461,21 +476,43 @@ struct ExplorerPackageBrowserView: View {
                     Button("Cerrar") { dismiss() }
                 }
             }
-            .task(id: target.id) {
+            .task(id: Filter(path: path, search: search, loaded: snapshot != nil, attempt: attempt)) {
+                guard let entries = snapshot?.entries else { visible = []; return }
+                let folder = path
+                let query = search
+                if !query.isEmpty { try? await Task.sleep(nanoseconds: 180_000_000) }
+                guard !Task.isCancelled else { return }
+                let rows = await Task.detached(priority: .userInitiated) {
+                    Self.children(entries, path: folder, search: query)
+                }.value
+                if !Task.isCancelled { visible = rows }
+            }
+            .task(id: attempt) {
                 loading = true
                 let package = target.url
                 snapshot = nil
                 details = nil
                 failed = false
                 message = nil
+                let secret = password.isEmpty ? nil : password
+                let rar = isRAR
+                let root = target.sourceRoot
                 let result = await Task.detached(priority: .userInitiated) {
-                    Result { try ExplorerPackageArchive.readIndex(package) }
+                    Result {
+                        try ExplorerFileEngine.checkedPath(package, root: root)
+                        return try ExplorerFileEngine.coordinatedRead(at: package) { url in
+                            try ExplorerFileEngine.checkedPath(url, root: root)
+                            if rar { return try ExplorerPackageArchive.readRARIndex(url, password: secret) }
+                            return try ExplorerPackageArchive.readIndex(url)
+                        }
+                    }
                 }.value
                 guard !Task.isCancelled else { return }
                 switch result {
                 case .success(let value):
                     snapshot = value
                     loading = false
+                    if rar { return }
                     loadingDetails = true
                     // Segunda fase: la carpeta ya está disponible aunque la
                     // lectura del icono o Info.plist tarde en este iPhone.
@@ -493,10 +530,7 @@ struct ExplorerPackageBrowserView: View {
             }
             .confirmationDialog(
                 selected?.name ?? "Extraer archivo",
-                isPresented: Binding(
-                    get: { selected != nil },
-                    set: { if !$0 { selected = nil } }
-                ),
+                isPresented: $showingMember,
                 titleVisibility: .visible
             ) {
                 Button("Extraer en esta carpeta") {
@@ -510,39 +544,18 @@ struct ExplorerPackageBrowserView: View {
                     }
                 }
             } message: {
-                Text("Se copiará solo este archivo. El IPA original no se modifica.")
+                Text("Se copiará solo este archivo. El original no se modifica.")
             }
         }
     }
 
-    private func export(_ entry: ExplorerPackageArchive.Entry, toOther: Bool) {
+    private func export(_ entry: ExplorerPackageArchive.Entry?, toOther: Bool) {
         let destination = toOther ? (target.otherDirectory ?? target.destinationDirectory)
             : target.destinationDirectory
         let root = toOther ? (target.otherRoot ?? target.destinationRoot)
             : target.destinationRoot
-        let package = target.url
-        let sourceRoot = target.sourceRoot
-        exporting = true
-        message = nil
-        Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                Result {
-                    try ExplorerPackageArchive.export(
-                        path: entry.path, from: package, into: destination,
-                        sourceRoot: sourceRoot, destinationRoot: root
-                    )
-                }
-            }.value
-            switch result {
-            case .success(let saved):
-                failed = false
-                message = "Extraído: " + saved.lastPathComponent
-                onExtracted()
-            case .failure(let error):
-                failed = true
-                message = error.localizedDescription
-            }
-            exporting = false
-        }
+        onExtract(entry?.path, destination, root, password.isEmpty ? nil : password)
+        password = ""
+        dismiss()
     }
 }

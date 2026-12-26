@@ -69,8 +69,12 @@ struct ExplorerView: View {
     @StateObject private var favorites = ExplorerFavoritesStore()
     @StateObject private var leftPane = ExplorerPaneState()
     @StateObject private var rightPane = ExplorerPaneState()
-    @StateObject private var operationQueue = ExplorerOperationQueue()
-    @StateObject private var trash = ExplorerTrashManager()
+    @StateObject private var operationQueue = ExplorerOperationQueue.shared
+    @StateObject private var trash = ExplorerTrashManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var dockDirection
+    @State private var confirmingDeletion = false
+    @State private var removingAccess: ExplorerStorageLocation?
 
     @State private var activePane = 0
     @State private var showFolderPicker = false
@@ -369,8 +373,13 @@ struct ExplorerView: View {
             }
         }
         .sheet(isPresented: $showTrash) {
-            ExplorerTrashView(trash: trash) {
-                Task {
+            ExplorerTrashView(trash: trash) { entry in
+                operationQueue.enqueue(
+                    title: "Restaurar " + entry.displayName, kind: .restore, totalUnits: 1,
+                    source: entry.rootPath + "/" + entry.trashRelativePath,
+                    destination: entry.rootPath + "/" + entry.originalRelativePath
+                ) { meter in
+                    try await trash.restore(entry, meter: meter)
                     await leftPane.refresh()
                     await rightPane.refresh()
                 }
@@ -389,11 +398,9 @@ struct ExplorerView: View {
             ExplorerPreviewSheet(url: target.url)
         }
         .sheet(item: $packageTarget) { target in
-            ExplorerPackageBrowserView(target: target) {
-                Task {
-                    await leftPane.refresh()
-                    await rightPane.refresh()
-                }
+            ExplorerPackageBrowserView(target: target) { member, directory, root, password in
+                enqueueExtraction(target.url, from: target.sourceRoot, into: directory,
+                                  root: root, member: member, password: password)
             }
         }
         .sheet(isPresented: $showShareSheet) {
@@ -472,19 +479,7 @@ struct ExplorerView: View {
         }
         .alert(
             "Eliminar",
-            isPresented: Binding(
-                get: {
-                    if case .delete = pendingAction {
-                        return true
-                    }
-                    return false
-                },
-                set: {
-                    if !$0, case .delete = pendingAction {
-                        pendingAction = nil
-                    }
-                }
-            )
+            isPresented: $confirmingDeletion
         ) {
             Button("Cancelar", role: .cancel) {
                 pendingAction = nil
@@ -548,7 +543,27 @@ struct ExplorerView: View {
 
     private var lifecycleConfiguredExplorer: some View {
         dialogPresentedExplorer
+        .confirmationDialog(
+            "Retirar acceso a la carpeta",
+            isPresented: Binding(get: { removingAccess != nil }, set: { if !$0 { removingAccess = nil } }),
+            presenting: removingAccess
+        ) { location in
+            Button("Retirar acceso", role: .destructive) {
+                favorites.removeFavorites(for: location.id)
+                if let local = locations.localLocation {
+                    for panel in [leftPane, rightPane] where panel.location?.id == location.id {
+                        panel.openLocation(local)
+                    }
+                }
+                locations.remove(location)
+            }
+        } message: { _ in
+            Text("La carpeta y sus archivos originales se conservarán. Para restaurar elementos de su papelera tendrás que autorizarla otra vez.")
+        }
+        .onReceive(operationQueue.failures) { globalError = $0 }
+        .onReceive(trash.failures) { globalError = $0 }
         .onAppear {
+            trash.locations = locations
             locations.refreshPersistentReferences()
 
             if leftPane.location == nil,
@@ -603,7 +618,8 @@ struct ExplorerView: View {
     }
 
     private var explorerBottomDock: some View {
-        HStack(spacing: 12) {
+        let busy = operationQueue.primary != nil
+        return HStack(spacing: 12) {
             HStack(spacing: 0) {
                 Button {
                     onOpenHome()
@@ -692,8 +708,10 @@ struct ExplorerView: View {
 
                     if trash.canUndo {
                         Button {
-                            operationQueue.enqueue(title: "Deshacer eliminación", kind: .restore) {
-                                try await trash.undoLast()
+                            let entry = trash.entries.first
+                            operationQueue.enqueue(title: "Deshacer eliminación", kind: .restore, totalUnits: 1,
+                                                   source: entry.map { $0.rootPath + "/" + $0.trashRelativePath } ?? "") { meter in
+                                try await trash.undoLast(meter: meter)
                                 await leftPane.refresh()
                                 await rightPane.refresh()
                             }
@@ -702,13 +720,6 @@ struct ExplorerView: View {
                         }
                     }
 
-                    if operationQueue.activeCount > 0 {
-                        Button {
-                            showOperations = true
-                        } label: {
-                            Label("Cola de operaciones", systemImage: "list.bullet.rectangle")
-                        }
-                    }
                 }
 
                 Section("Archivos") {
@@ -944,13 +955,26 @@ struct ExplorerView: View {
             .accessibilityLabel("Acciones")
             }
             .buttonStyle(NikaidoGlassActionStyle())
+            .padding(.trailing, busy ? 44 : 0)
             .padding(.horizontal, 4)
             .padding(.vertical, 5)
             .modifier(NikaidoGlassCapsule())
 
-            // Independiente de la cápsula: acción principal claramente separada.
-            floatingAddButton
+            ZStack {
+                if let job = operationQueue.primary {
+                    ExplorerTaskCircle(job: job) { showOperations = true }
+                        .transition(reduceMotion ? .identity : .scale.combined(with: .opacity))
+                }
+            }
+            .frame(width: 60, height: 54)
         }
+        // One live Menu travels between slots, even if jobs change rapidly.
+        .overlay(alignment: .trailing) {
+            floatingAddButton
+                .frame(width: 60)
+                .offset(x: busy ? (dockDirection == .leftToRight ? -68 : 68) : 0)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: busy)
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 8)
@@ -1051,7 +1075,8 @@ struct ExplorerView: View {
 
         let vault = privateVault
 
-        operationQueue.enqueue(title: title, kind: deleteOriginals ? .move : .copy) {
+        operationQueue.enqueue(title: title, kind: deleteOriginals ? .move : .copy, totalUnits: items.count,
+                               source: root.path, destination: "Bóveda") { meter in
             for item in items {
                 try ExplorerFileEngine.ensureInsideRoot(item.url, root: root)
                 guard vault.isUnlocked else { throw PrivateVaultError.locked }
@@ -1060,6 +1085,7 @@ struct ExplorerView: View {
                     into: vault,
                     parentID: destinationID
                 )
+                meter.processed(item.name)
             }
 
             if deleteOriginals {
@@ -1203,8 +1229,8 @@ struct ExplorerView: View {
                         sourceRoot: root,
                         destinationDirectory: dir,
                         destinationRoot: root,
-                        otherDirectory: splitOpen ? alternate.currentURL : nil,
-                        otherRoot: splitOpen ? alternate.location?.rootURL : nil
+                        otherDirectory: splitOpen && !vaultPaneOpen ? alternate.currentURL : nil,
+                        otherRoot: splitOpen && !vaultPaneOpen ? alternate.location?.rootURL : nil
                     )
                 } else if ExplorerTextEditorView.canEdit(item) {
                     openEditor(item, paneIndex: index)
@@ -1299,6 +1325,7 @@ struct ExplorerView: View {
             },
             dragState: dragState,
             externalLocations: locations.locations.filter { $0.kind == .authorized },
+            onRemoveAccess: { removingAccess = $0 },
             onOpenLocation: { location in
                 activePane = index
                 self.pane(at: index).openLocation(location)
@@ -1407,6 +1434,7 @@ struct ExplorerView: View {
 
     private var floatingAddButton: some View {
         let canCreate = active.currentURL != nil
+        let size: CGFloat = operationQueue.primary == nil ? 54 : 44
 
         return Menu {
             Button {
@@ -1441,9 +1469,10 @@ struct ExplorerView: View {
             Image(systemName: "plus")
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(.white)
-                .frame(width: 54, height: 54)
+                .frame(width: size, height: size)
                 .modifier(NikaidoGlassFloatingCircle(tint: nikaidoAccent))
         }
+        .accessibilityLabel("Crear o importar")
         .disabled(!canCreate)
         .opacity(canCreate ? 1 : 0.4)
         .padding(.horizontal, 3)
@@ -1549,18 +1578,9 @@ struct ExplorerView: View {
     ) {
         guard !items.isEmpty else { return }
 
-        if confirmDelete {
-            pendingAction = .delete(
-                items,
-                pane: paneIndex
-            )
-        } else {
-            pendingAction = .delete(
-                items,
-                pane: paneIndex
-            )
-            performDelete()
-        }
+        pendingAction = .delete(items, pane: paneIndex)
+        if confirmDelete { confirmingDeletion = true }
+        else { performDelete() }
     }
 
     private func performDelete() {
@@ -1574,10 +1594,21 @@ struct ExplorerView: View {
         operationQueue.enqueue(
             title: items.count == 1 ? "Eliminar \(items[0].name)" : "Eliminar \(items.count) elementos",
             kind: .trash,
-            totalUnits: items.count
-        ) {
-            try await trash.moveToTrash(items, root: location.rootURL)
-            await targetPane.refresh()
+            totalUnits: items.count,
+            source: items[0].url.deletingLastPathComponent().path,
+            destination: location.rootURL.appendingPathComponent(".NikaidoTrash").path
+        ) { meter in
+            do {
+                try await trash.moveToTrash(items, root: location.rootURL, meter: meter)
+            } catch {
+                await refreshFolder(items[0].url.deletingLastPathComponent())
+                let message = ExplorerErrorText.message(for: error)
+                throw ExplorerOperationError.operationFailed(
+                    message + " Si faltan permisos, selecciona la carpeta que contiene el archivo en Archivos. "
+                    + "Los elementos ya movidos se pueden restaurar desde la papelera."
+                )
+            }
+            await refreshFolder(items[0].url.deletingLastPathComponent())
         }
     }
 
@@ -1605,17 +1636,18 @@ struct ExplorerView: View {
         operationQueue.enqueue(
             title: title,
             kind: moving ? .move : .copy,
-            totalUnits: items.count
-        ) {
+            totalUnits: items.count,
+            source: items[0].url.deletingLastPathComponent().path, destination: destinationDirectory.path
+        ) { meter in
             if moving {
                 try await ExplorerFileEngine.move(
                     items, sourceRoot: sourceRoot, to: destinationDirectory,
-                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy
+                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy, meter: meter
                 )
             } else {
                 try await ExplorerFileEngine.copy(
                     items, sourceRoot: sourceRoot, to: destinationDirectory,
-                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy
+                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy, meter: meter
                 )
             }
             await sourcePane.refresh()
@@ -1830,17 +1862,18 @@ struct ExplorerView: View {
         operationQueue.enqueue(
             title: title,
             kind: moving ? .move : .copy,
-            totalUnits: movable.count
-        ) {
+            totalUnits: movable.count,
+            source: movable[0].url.deletingLastPathComponent().path, destination: destinationDirectory.path
+        ) { meter in
             if moving {
                 try await ExplorerFileEngine.move(
                     movable, sourceRoot: sourceRoot, to: destinationDirectory,
-                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy
+                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy, meter: meter
                 )
             } else {
                 try await ExplorerFileEngine.copy(
                     movable, sourceRoot: sourceRoot, to: destinationDirectory,
-                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy
+                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy, meter: meter
                 )
             }
             await leftPane.refresh()
@@ -1866,20 +1899,34 @@ struct ExplorerView: View {
             return
         }
 
-        Task {
-            isOperating = true
-            defer { isOperating = false }
+        operationQueue.enqueue(title: "Crear ZIP", kind: .compress, source: currentURL.path,
+                               destination: currentURL.path) { meter in
+            _ = try await ExplorerArchiveManager.createZIP(
+                from: items, in: currentURL, root: root, meter: meter
+            )
+            await refreshFolder(currentURL)
+        }
+    }
 
-            do {
-                _ = try await ExplorerArchiveManager.createZIP(
-                    from: items,
-                    in: currentURL,
-                    root: root
-                )
-                await targetPane.refresh()
-            } catch {
-                globalError = ExplorerErrorText.message(for: error)
-            }
+    private func refreshFolder(_ folder: URL) async {
+        for pane in [leftPane, rightPane] where pane.currentURL?.standardizedFileURL.path == folder.standardizedFileURL.path {
+            await pane.refresh()
+        }
+    }
+
+    private func enqueueExtraction(
+        _ archive: URL, from sourceRoot: URL, into directory: URL, root: URL,
+        member: String? = nil, password: String?
+    ) {
+        operationQueue.enqueue(
+            title: "Extraer " + (member ?? archive.lastPathComponent), kind: .extract,
+            source: archive.path, destination: directory.path
+        ) { meter in
+            try await ExplorerArchiveManager.extract(
+                archiveURL: archive, into: directory, sourceRoot: sourceRoot,
+                root: root, member: member, password: password, meter: meter
+            )
+            await refreshFolder(directory)
         }
     }
 
@@ -1904,37 +1951,7 @@ struct ExplorerView: View {
         pendingAction = nil
         archivePassword = ""
 
-        Task {
-            isOperating = true
-            defer { isOperating = false }
-
-            var destination = currentURL.appendingPathComponent(
-                item.url.deletingPathExtension().lastPathComponent,
-                isDirectory: true
-            )
-
-            if FileManager.default.fileExists(
-                atPath: destination.path
-            ) {
-                destination = ExplorerFileEngine.uniqueDestination(
-                    for: destination,
-                    in: currentURL
-                )
-            }
-
-            do {
-                try await ExplorerArchiveManager.extract(
-                    archiveURL: item.url,
-                    to: destination,
-                    root: root,
-                    password: password
-                )
-
-                await targetPane.refresh()
-            } catch {
-                globalError = ExplorerErrorText.message(for: error)
-            }
-        }
+        enqueueExtraction(item.url, from: root, into: currentURL, root: root, password: password)
     }
 }
 
@@ -1965,6 +1982,7 @@ struct ExplorerPaneView: View {
     let onCustomDrop: (ExplorerDropRequest) -> Void
     @ObservedObject var dragState: ExplorerDragState
     let externalLocations: [ExplorerStorageLocation]
+    let onRemoveAccess: (ExplorerStorageLocation) -> Void
     let onOpenLocation: (ExplorerStorageLocation) -> Void
     let onGoHome: () -> Void
 
@@ -2093,6 +2111,11 @@ struct ExplorerPaneView: View {
                             onActivate()
                             onOpenLocation(location)
                         }
+                        .contextMenu {
+                            Button { onRemoveAccess(location) } label: {
+                                Label("Retirar acceso", systemImage: "folder.badge.minus")
+                            }
+                        }
                         .explorerExternalProbe(dragState, location: location)
                     }
                 }
@@ -2206,6 +2229,11 @@ struct ExplorerPaneView: View {
                         .onTapGesture {
                             onActivate()
                             onOpenLocation(location)
+                        }
+                        .contextMenu {
+                            Button { onRemoveAccess(location) } label: {
+                                Label("Retirar acceso", systemImage: "folder.badge.minus")
+                            }
                         }
                         .explorerExternalProbe(dragState, location: location)
                     }
@@ -2395,7 +2423,7 @@ struct ExplorerPaneView: View {
             Button {
                 onOpenFile(item)
             } label: {
-                Label(item.isAppPackage || item.pathExtension == "zip"
+                Label(item.isAppPackage || ExplorerPackageArchive.recognizes(item.url)
                       ? "Explorar contenido" : "Vista rápida", systemImage: "eye")
             }
         }
@@ -2919,7 +2947,7 @@ struct ExplorerStorageLocationsView: View {
                                 Button(role: .destructive) {
                                     removeLocation(location)
                                 } label: {
-                                    Label("Quitar", systemImage: "trash")
+                                    Label("Retirar acceso", systemImage: "folder.badge.minus")
                                 }
                             }
                         }

@@ -46,7 +46,10 @@ enum ExplorerFileEngine {
                     }
 
                     let name = values.name ?? url.lastPathComponent
-                    if name == ".NikaidoTrash" {
+                    if name.lowercased() == ".nikaidotrash" ||
+                        (name.hasPrefix(".nikaido-extract-") && UUID(uuidString: String(name.dropFirst(".nikaido-extract-".count))) != nil) ||
+                        (name.hasPrefix(".nikaido-zip-") && name.hasSuffix(".zip") &&
+                         UUID(uuidString: String(name.dropFirst(".nikaido-zip-".count).dropLast(4))) != nil) {
                         continue
                     }
                     let hidden = values.isHidden == true || name.hasPrefix(".")
@@ -294,7 +297,8 @@ enum ExplorerFileEngine {
         sourceRoot: URL,
         to destinationDirectory: URL,
         destinationRoot: URL,
-        conflictPolicy: ExplorerConflictPolicy
+        conflictPolicy: ExplorerConflictPolicy,
+        meter: ExplorerMeter? = nil
     ) async throws {
         try await transfer(
             items,
@@ -302,6 +306,7 @@ enum ExplorerFileEngine {
             destinationDirectory: destinationDirectory,
             destinationRoot: destinationRoot,
             conflictPolicy: conflictPolicy,
+            meter: meter,
             moving: false
         )
     }
@@ -311,7 +316,8 @@ enum ExplorerFileEngine {
         sourceRoot: URL,
         to destinationDirectory: URL,
         destinationRoot: URL,
-        conflictPolicy: ExplorerConflictPolicy
+        conflictPolicy: ExplorerConflictPolicy,
+        meter: ExplorerMeter? = nil
     ) async throws {
         try await transfer(
             items,
@@ -319,6 +325,7 @@ enum ExplorerFileEngine {
             destinationDirectory: destinationDirectory,
             destinationRoot: destinationRoot,
             conflictPolicy: conflictPolicy,
+            meter: meter,
             moving: true
         )
     }
@@ -374,6 +381,37 @@ enum ExplorerFileEngine {
         }
     }
 
+    /// Restrict file operations to literal children of the active grant.
+    /// Resolving only the final URL misses dangling links and in-root aliases.
+    static func checkedPath(_ url: URL, root: URL, allowRoot: Bool = false) throws {
+        let base = root.standardizedFileURL
+        let path = url.standardizedFileURL
+        let prefix = base.pathComponents
+        guard base.isFileURL, path.isFileURL, prefix.count > 1,
+              path.pathComponents.starts(with: prefix),
+              allowRoot || path.pathComponents.count > prefix.count else {
+            throw ExplorerOperationError.outsideAuthorizedRoot
+        }
+        var cursor = base
+        let fm = FileManager.default
+        func rejectLink() throws {
+            do {
+                let attrs = try fm.attributesOfItem(atPath: cursor.path)
+                if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                    throw ExplorerOperationError.outsideAuthorizedRoot
+                }
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                // A new child can be absent. Never skip permission errors.
+            }
+        }
+        try rejectLink()
+        for part in path.pathComponents.dropFirst(prefix.count) {
+            cursor.appendPathComponent(part)
+            try rejectLink()
+        }
+        try ensureInsideRoot(path, root: base)
+    }
+
     // MARK: - Transfer transaction
 
     private static func transfer(
@@ -382,6 +420,7 @@ enum ExplorerFileEngine {
         destinationDirectory: URL,
         destinationRoot: URL,
         conflictPolicy: ExplorerConflictPolicy,
+        meter: ExplorerMeter?,
         moving: Bool
     ) async throws {
         try ensureInsideRoot(destinationDirectory, root: destinationRoot)
@@ -469,6 +508,7 @@ enum ExplorerFileEngine {
                                 )
                             }
                         } catch {
+                            meter?.processed(destination.path)
                             // The destination has already been committed. Never
                             // delete it to "roll back" a failed source delete;
                             // that could lose the only good copy on a provider.
@@ -481,6 +521,7 @@ enum ExplorerFileEngine {
                         }
                     }
                 }
+                meter?.processed(destination.path)
             }
         }.value
     }
@@ -687,7 +728,7 @@ enum ExplorerFileEngine {
         }
     }
 
-    private static func coordinatedRead<T>(
+    static func coordinatedRead<T>(
         at url: URL,
         _ operation: (URL) throws -> T
     ) throws -> T {
@@ -718,7 +759,7 @@ enum ExplorerFileEngine {
         return try operationResult.get()
     }
 
-    private static func coordinatedWrite(
+    static func coordinatedWrite(
         at url: URL,
         options: NSFileCoordinator.WritingOptions = [],
         _ operation: (URL) throws -> Void
