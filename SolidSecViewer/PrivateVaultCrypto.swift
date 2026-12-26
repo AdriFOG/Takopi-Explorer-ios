@@ -471,6 +471,45 @@ enum PrivateVaultCrypto {
             }
         }
 
+        /// Authenticate one selected legacy remote blob without downloading it to disk.
+        /// The untrusted manifest cannot supply frame hashes; authenticate the full
+        /// plaintext against the digest in the opened encrypted index before returning
+        /// the verified ordinal table. Each subsequent read rechecks its frame hash.
+        static func verifiedRemoteFrameHashes(remote: RangeSource, encryptedSize: Int64,
+                                              key: Data, size: Int64, digest: Data) throws -> [Data] {
+            let chunk = PrivateVaultCrypto.chunkSize
+            guard key.count == PrivateVaultCrypto.keySize, (0...500 * 1024 * 1024 * 1024).contains(size),
+                  digest.count == 32,
+                  encryptedSize == 12 + size + ((size + Int64(chunk) - 1) / Int64(chunk)) * 32,
+                  try remote(0, 12) == PrivateVaultCrypto.blobMagic
+                    + PrivateVaultCrypto.uint32Data(UInt32(chunk)) else {
+                throw PrivateVaultCryptoError.integrityMismatch
+            }
+            var hashes: [Data] = []
+            var hasher = SHA256()
+            var plainOffset: Int64 = 0
+            var encryptedOffset: UInt64 = 12
+            while plainOffset < size {
+                let plainCount = Int(min(Int64(chunk), size - plainOffset))
+                let combinedCount = plainCount + 28
+                let block = try remote(encryptedOffset, combinedCount + 4)
+                guard block.count == combinedCount + 4,
+                      block.prefix(4) == PrivateVaultCrypto.uint32Data(UInt32(combinedCount)) else {
+                    throw PrivateVaultCryptoError.integrityMismatch
+                }
+                let combined = Data(block.dropFirst(4))
+                let plaintext = try PrivateVaultCrypto.openSmall(combined, key: key)
+                guard plaintext.count == plainCount else { throw PrivateVaultCryptoError.integrityMismatch }
+                hasher.update(data: plaintext)
+                hashes.append(Data(SHA256.hash(data: combined)))
+                plainOffset += Int64(plainCount)
+                encryptedOffset += UInt64(block.count)
+            }
+            guard plainOffset == size, encryptedOffset == UInt64(encryptedSize),
+                  Data(hasher.finalize()) == digest else { throw PrivateVaultCryptoError.integrityMismatch }
+            return hashes
+        }
+
         // Only bounded non-video previews may use the legacy fallback.
         // No plaintext escapes before authenticating the complete file.
         static func legacyPreview(remote: RangeSource, encryptedSize: Int64,

@@ -10,7 +10,7 @@ import Network
 import Security
 
 private enum RemoteError: LocalizedError {
-    case qr, connection, password, damaged, unsupported, legacy, size
+    case qr, connection, password, damaged, unsupported, legacy, size, secPassword, secFormat
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +21,8 @@ private enum RemoteError: LocalizedError {
         case .unsupported: return "Vista previa disponible para fotos, texto UTF-8 y videos compatibles con iOS."
         case .legacy: return "El índice antiguo no permite verificar este archivo por rangos. Se ha bloqueado su lectura."
         case .size: return "El archivo supera el límite de vista previa en memoria."
+        case .secPassword: return "Contraseña .sec incorrecta o colección .sec incompatible."
+        case .secFormat: return "La colección .sec contiene archivos o cabeceras incompatibles. No se modificó el respaldo."
         }
     }
 }
@@ -221,7 +223,7 @@ private struct RemoteCatalog {
 }
 
 private enum RemotePreview {
-    case video(PrivateVaultCrypto.RandomAccessReader)
+    case video(any PrivateVaultVideoRangeReader)
     case image(CGImage)
     case text(String)
 }
@@ -231,43 +233,189 @@ private struct RemoteContents {
     var key: Data
     let entries: [PrivateVaultEntry]
 
-    func preview(_ entry: PrivateVaultEntry) throws -> RemotePreview {
-        guard let name = entry.blobName, let file = catalog.files["blobs/" + name] else {
-            throw RemoteError.damaged
-        }
-        let source: PrivateVaultCrypto.RandomAccessReader.RangeSource = { [wire = catalog.wire] in
+    private func source(_ entry: PrivateVaultEntry) throws -> (PrivateVaultCrypto.RandomAccessReader.RangeSource, Int64) {
+        guard entry.kind == .file, let name = entry.blobName,
+              let file = catalog.files["blobs/" + name] else { throw RemoteError.damaged }
+        let read: PrivateVaultCrypto.RandomAccessReader.RangeSource = { [wire = catalog.wire] in
             try wire.read(file.id, $0, $1)
         }
-        let size = entry.originalSize
-        let text = ["txt", "md", "json", "csv", "log"].contains(entry.fileExtension)
-        guard entry.isVideo || entry.isImage || text else { throw RemoteError.unsupported }
-        guard entry.isVideo || size <= (text ? 1_048_576 : 16_777_216) else { throw RemoteError.size }
-        let bytes: Data
-        if let hashes = entry.blobChunkSHA256 {
-            let reader = try PrivateVaultCrypto.RandomAccessReader(
-                remote: source, encryptedSize: file.record.size, key: key,
-                expectedPlaintextSize: size, frameSHA256: hashes)
-            if entry.isVideo { return .video(reader) }
-            defer { reader.invalidate() }
-            bytes = try reader.read(offset: 0, length: Int(size))
-        } else {
-            guard !entry.isVideo, let digest = entry.contentSHA256 else { throw RemoteError.legacy }
-            bytes = try PrivateVaultCrypto.RandomAccessReader.legacyPreview(
-                remote: source, encryptedSize: file.record.size, key: key, size: size, digest: digest)
+        return (read, file.record.size)
+    }
+
+    func reader(_ entry: PrivateVaultEntry, verifyLegacy: Bool = false) throws -> PrivateVaultCrypto.RandomAccessReader {
+        let (read, encryptedSize) = try source(entry)
+        let hashes: [Data]
+        if let existing = entry.blobChunkSHA256 { hashes = existing }
+        else if verifyLegacy, let digest = entry.contentSHA256 {
+            // Authenticate the selected legacy file in bounded memory before any
+            // preview. Keep only its frame hashes; never modify the backup/index.
+            hashes = try PrivateVaultCrypto.RandomAccessReader.verifiedRemoteFrameHashes(
+                remote: read, encryptedSize: encryptedSize, key: key,
+                size: entry.originalSize, digest: digest)
+        } else { throw RemoteError.legacy }
+        return try PrivateVaultCrypto.RandomAccessReader(remote: read,
+            encryptedSize: encryptedSize, key: key,
+            expectedPlaintextSize: entry.originalSize, frameSHA256: hashes)
+    }
+
+    func boundedOuter(_ entry: PrivateVaultEntry, limit: Int64) throws -> Data {
+        guard entry.originalSize >= 0, entry.originalSize <= limit else { throw RemoteError.size }
+        if entry.blobChunkSHA256 != nil {
+            let r = try reader(entry)
+            defer { r.invalidate() }
+            return try r.read(offset: 0, length: Int(entry.originalSize))
         }
-        if text, let value = String(data: bytes, encoding: .utf8) { return .text(value) }
-        if entry.isImage, let image = CGImageSourceCreateWithData(bytes as CFData, nil) {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 2560
-            ]
-            if let thumb = CGImageSourceCreateThumbnailAtIndex(image, 0, options as CFDictionary) {
-                return .image(thumb)
+        guard let digest = entry.contentSHA256 else { throw RemoteError.legacy }
+        let (read, encryptedSize) = try source(entry)
+        return try PrivateVaultCrypto.RandomAccessReader.legacyPreview(remote: read,
+            encryptedSize: encryptedSize, key: key, size: entry.originalSize, digest: digest)
+    }
+
+    func preview(_ entry: PrivateVaultEntry) throws -> RemotePreview {
+        let format = RemoteFileFormat(name: entry.name)
+        guard format.video || format.image || format.text else { throw RemoteError.unsupported }
+        if format.video { return .video(try reader(entry)) }
+        return try format.render(boundedOuter(entry, limit: format.previewLimit))
+    }
+
+    func unlockSec(_ folder: PrivateVaultEntry, password: String) throws -> RemoteSecCollection {
+        guard folder.isSecCollectionFolder else { throw RemoteError.secFormat }
+        let children = entries.filter { $0.parentID == folder.id }
+        let candidates = children.filter { $0.kind == .file && $0.originalSize == Int64(SecCollectionCrypto.headerSize) }
+        // Prevent a damaged or hostile index from starting unbounded PBKDF2 work.
+        guard !candidates.isEmpty, candidates.count <= 128 else { throw RemoteError.secFormat }
+        var keys: [Data: Data] = [:]
+        defer { keys.removeAll() }
+        var found: (Data, Data, Data)?
+        for entry in candidates {
+            let raw = try boundedOuter(entry, limit: Int64(SecCollectionCrypto.headerSize))
+            guard raw.count == SecCollectionCrypto.headerSize else { throw RemoteError.secFormat }
+            let salt = Data(raw.prefix(16)), iv = Data(raw.dropFirst(16).prefix(16))
+            let header = salt + iv
+            let derived: Data
+            if let previous = keys[header] { derived = previous }
+            else { derived = try SecCollectionCrypto.deriveKey(password: password, salt: salt); keys[header] = derived }
+            guard let encoded = SecCollectionCrypto.decodeBase64URL(entry.name),
+                  let decoded = try? SecCollectionCrypto.aesCTR(encoded, key: derived, iv: iv),
+                  String(data: decoded, encoding: .utf8) == ".key" else { continue }
+            guard case nil = found else { throw RemoteError.secFormat }
+            found = (derived, salt, iv)
+        }
+        guard let (secKey, salt, iv) = found else { throw RemoteError.secPassword }
+        var byParent: [UUID: [PrivateVaultEntry]] = [:]
+        for entry in entries { if let parent = entry.parentID { byParent[parent, default: []].append(entry) } }
+        var pending = [folder.id]
+        var seen = Set<UUID>()
+        var decoded: [UUID: [RemoteSecEntry]] = [:]
+        while let parent = pending.popLast() {
+            guard seen.insert(parent).inserted else { throw RemoteError.secFormat }
+            var members: [RemoteSecEntry] = []
+            for entry in byParent[parent] ?? [] {
+                guard let encoded = SecCollectionCrypto.decodeBase64URL(entry.name),
+                      let bytes = try? SecCollectionCrypto.aesCTR(encoded, key: secKey, iv: iv),
+                      let name = String(data: bytes, encoding: .utf8), !name.isEmpty,
+                      !name.contains("/"), !name.contains("\\"),
+                      name != ".", name != ".." else { throw RemoteError.secFormat }
+                if name == ".key", entry.kind == .file { continue }
+                members.append(RemoteSecEntry(source: entry, name: name))
+                if entry.kind == .folder { pending.append(entry.id) }
             }
+            decoded[parent] = members.sorted {
+                if $0.source.kind != $1.source.kind { return $0.source.kind == .folder }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+        }
+        return RemoteSecCollection(folder: folder, key: secKey, salt: salt, iv: iv, children: decoded)
+    }
+}
+
+private struct RemoteFileFormat {
+    let name: String
+    var ext: String { URL(fileURLWithPath: name).pathExtension.lowercased() }
+    var video: Bool { ["mp4", "mov", "m4v", "mkv", "webm", "avi", "3gp", "ts", "m2ts", "mpg", "mpeg"].contains(ext) }
+    var image: Bool { ["jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", "tif", "tiff"].contains(ext) }
+    var text: Bool { ["txt", "md", "json", "csv", "log"].contains(ext) }
+    var previewLimit: Int64 { text ? 1_048_576 : 16_777_216 }
+
+    func render(_ bytes: Data) throws -> RemotePreview {
+        if text, let value = String(data: bytes, encoding: .utf8) { return .text(value) }
+        if image, let source = CGImageSourceCreateWithData(bytes as CFData, nil) {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 2560]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) { return .image(thumb) }
         }
         throw RemoteError.unsupported
     }
+}
+
+private struct RemoteSecEntry: Identifiable {
+    let source: PrivateVaultEntry
+    let name: String
+    var id: UUID { source.id }
+    var format: RemoteFileFormat { RemoteFileFormat(name: name) }
+}
+
+private struct RemoteSecCollection {
+    let folder: PrivateVaultEntry
+    var key: Data
+    let salt: Data
+    let iv: Data
+    let children: [UUID: [RemoteSecEntry]]
+
+    func preview(_ item: RemoteSecEntry, contents: RemoteContents) throws -> RemotePreview {
+        let entry = item.source, format = item.format
+        let headerSize = Int64(SecCollectionCrypto.headerSize)
+        guard entry.kind == .file, entry.originalSize >= headerSize else { throw RemoteError.secFormat }
+        guard format.video || format.image || format.text else { throw RemoteError.unsupported }
+        if format.video {
+            let outer = try contents.reader(entry, verifyLegacy: true)
+            do { return .video(try RemoteSecVideoReader(outer: outer, key: key, salt: salt, iv: iv)) }
+            catch { outer.invalidate(); throw error }
+        }
+        guard entry.originalSize - headerSize <= format.previewLimit else { throw RemoteError.size }
+        // Legacy fallback has a hard cap including the .sec header.
+        let raw = try contents.boundedOuter(entry, limit: min(format.previewLimit + headerSize, 16_777_216))
+        guard raw.count >= SecCollectionCrypto.headerSize, raw.prefix(32) == salt + iv else { throw RemoteError.secFormat }
+        let bytes = try SecCollectionCrypto.aesCTR(Data(raw.dropFirst(SecCollectionCrypto.headerSize)), key: key, iv: iv)
+        return try format.render(bytes)
+    }
+}
+
+/// Decrypt inner CTR ranges only after the outer Vault GCM frame has been
+/// authenticated against its ordinal hash. Used by the existing AV loader.
+private final class RemoteSecVideoReader: PrivateVaultVideoRangeReader, @unchecked Sendable {
+    private let outer: PrivateVaultCrypto.RandomAccessReader
+    private var key: Data
+    private var iv: Data
+    private let lock = NSLock()
+    private var closed = false
+    let plaintextSize: Int64
+
+    init(outer: PrivateVaultCrypto.RandomAccessReader, key: Data, salt: Data, iv: Data) throws {
+        let size = Int64(SecCollectionCrypto.headerSize)
+        guard outer.plaintextSize >= size,
+              try outer.read(offset: 0, length: Int(size)).prefix(32) == salt + iv else { throw RemoteError.secFormat }
+        self.outer = outer; self.key = key; self.iv = iv
+        self.plaintextSize = outer.plaintextSize - size
+    }
+
+    func read(offset: Int64, length: Int) throws -> Data {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { throw RemoteError.connection }
+        guard offset >= 0, length >= 0, offset <= plaintextSize,
+              Int64(length) <= plaintextSize - offset else { throw RemoteError.secFormat }
+        let bytes = try outer.read(offset: offset + Int64(SecCollectionCrypto.headerSize), length: length)
+        return try SecCollectionCrypto.aesCTR(bytes, key: key, iv: iv, streamOffset: offset)
+    }
+
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { return }; closed = true
+        key.resetBytes(in: 0..<key.count); key.removeAll()
+        iv.resetBytes(in: 0..<iv.count); iv.removeAll()
+        outer.invalidate()
+    }
+    deinit { invalidate() }
 }
 
 @MainActor
@@ -280,6 +428,9 @@ private final class RemoteBrowser: ObservableObject {
     @Published var playback: PrivateVaultVideoPlayback?
     @Published var path: [PrivateVaultEntry] = []
     @Published var title: String?
+    @Published var secPending: PrivateVaultEntry?
+    @Published var secCollection: RemoteSecCollection?
+    @Published var secPath: [RemoteSecEntry] = []
     private var wire: RemoteWire?
     private var selection = UUID()
 
@@ -293,10 +444,26 @@ private final class RemoteBrowser: ObservableObject {
         title = nil
     }
 
+    func closeSec() {
+        if let count = secCollection?.key.count { secCollection?.key.resetBytes(in: 0..<count) }
+        secCollection = nil
+        secPending = nil
+        secPath.removeAll()
+    }
+
+    func back() {
+        if preview != nil { closePreview() }
+        else if !secPath.isEmpty { _ = secPath.popLast() }
+        else if secPending != nil || secCollection != nil { closeSec() }
+        else { _ = path.popLast() }
+        notice = nil
+    }
+
     func lock(_ reason: String? = nil) {
         wire?.close()
         wire = nil
         closePreview()
+        closeSec()
         path.removeAll()
         if contents != nil { contents?.key.resetBytes(in: 0..<PrivateVaultCrypto.keySize) }
         contents = nil
@@ -356,19 +523,39 @@ private final class RemoteBrowser: ObservableObject {
         } done: { [weak self] in self?.contents = $0 }
     }
 
+    func unlockSec(_ password: String) {
+        guard let contents, let folder = secPending, busy == nil else { return }
+        perform("Desbloqueando colección .sec…", wire: contents.catalog.wire) {
+            try contents.unlockSec(folder, password: password)
+        } done: { [weak self] collection in
+            guard let self, self.secPending?.id == folder.id else { return }
+            self.secCollection = collection
+            self.secPath = []
+        }
+    }
+
     func select(_ entry: PrivateVaultEntry) {
         guard let contents, busy == nil else { return }
         notice = nil
+        if entry.isSecCollectionFolder { closeSec(); secPending = entry; return }
         if entry.kind == .folder { path.append(entry); return }
-        let ticket = UUID()
-        selection = ticket
-        perform("Verificando archivo…", wire: contents.catalog.wire) {
-            try contents.preview(entry)
-        } done: { [weak self] preview in
+        openPreview(name: entry.name, wire: contents.catalog.wire) { try contents.preview(entry) }
+    }
+
+    func selectSec(_ item: RemoteSecEntry) {
+        guard let contents, let collection = secCollection, busy == nil else { return }
+        if item.source.kind == .folder { secPath.append(item); return }
+        openPreview(name: item.name, wire: contents.catalog.wire) {
+            try collection.preview(item, contents: contents)
+        }
+    }
+
+    private func openPreview(name: String, wire current: RemoteWire, work: @escaping () throws -> RemotePreview) {
+        let ticket = UUID(); selection = ticket
+        perform("Verificando archivo…", wire: current, work: work) { [weak self] preview in
             guard let self, self.selection == ticket else { return }
             if case .video(let reader) = preview {
-                let loader = PrivateVaultVideoResourceLoader(reader: reader, filename: entry.name) {
-                    [weak self] in
+                let loader = PrivateVaultVideoResourceLoader(reader: reader, filename: name) { [weak self] in
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.selection == ticket else { return }
                         self.lock("No se pudo verificar el video o se perdió la conexión.")
@@ -386,10 +573,10 @@ private final class RemoteBrowser: ObservableObject {
                     return
                 }
             }
-            self.title = entry.name
-            self.preview = preview
+            self.title = name; self.preview = preview
         }
     }
+
 }
 
 struct TakopiRemoteVaultView: View {
@@ -399,6 +586,7 @@ struct TakopiRemoteVaultView: View {
     @StateObject private var browser = RemoteBrowser()
     @State private var scanner = false
     @State private var password = ""
+    @State private var secPassword = ""
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -422,7 +610,11 @@ struct TakopiRemoteVaultView: View {
                         if let notice = browser.notice {
                             Section { Text(notice).foregroundStyle(.red).font(.footnote) }
                         }
-                        if let vault = browser.contents {
+                        if let collection = browser.secCollection {
+                            secListing(collection)
+                        } else if let pending = browser.secPending {
+                            secAccess(pending)
+                        } else if let vault = browser.contents {
                             listing(vault.entries)
                         } else {
                             access
@@ -430,15 +622,14 @@ struct TakopiRemoteVaultView: View {
                     }
                 }
             }
-            .navigationTitle(browser.title ?? browser.path.last?.name ?? "Remote Vault")
+            .navigationTitle(browser.title ?? browser.secPath.last?.name ?? browser.secPending?.name ?? browser.path.last?.name ?? "Remote Vault")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    if browser.busy == nil && (browser.preview != nil || !browser.path.isEmpty) {
+                    if browser.busy == nil && (browser.preview != nil || browser.secPending != nil || !browser.path.isEmpty) {
                         Button("Atrás") {
-                            if browser.preview != nil { browser.closePreview() }
-                            else { _ = browser.path.popLast() }
-                            browser.notice = nil
+                            secPassword = ""
+                            browser.back()
                         }
                     }
                 }
@@ -463,7 +654,7 @@ struct TakopiRemoteVaultView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             exit()
         }
-        .onDisappear { password = ""; browser.lock() }
+        .onDisappear { password = ""; secPassword = ""; browser.lock() }
     }
 
     private func listing(_ entries: [PrivateVaultEntry]) -> some View {
@@ -476,7 +667,7 @@ struct TakopiRemoteVaultView: View {
             ForEach(children) { entry in
                 Button { browser.select(entry) } label: {
                     HStack {
-                        Image(systemName: entry.kind == .folder ? "folder.fill" :
+                        Image(systemName: entry.isSecCollectionFolder ? "lock.fill" : entry.kind == .folder ? "folder.fill" :
                             entry.isVideo ? "play.rectangle" : entry.isImage ? "photo" : "doc")
                             .foregroundStyle(entry.kind == .folder ? Color.orange : accent)
                         Text(verbatim: entry.name).lineLimit(2).foregroundStyle(.primary)
@@ -489,6 +680,44 @@ struct TakopiRemoteVaultView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func secAccess(_ folder: PrivateVaultEntry) -> some View {
+        Section {
+            Label("Colección .sec cifrada", systemImage: "lock.shield")
+                .font(.headline)
+            Text("Introduce la contraseña propia de esta carpeta .sec, no la de Takopi Vault.")
+                .foregroundStyle(.secondary)
+            SecureField("Contraseña original .sec", text: $secPassword)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Desbloquear carpeta") {
+                browser.unlockSec(secPassword); secPassword = ""
+            }.disabled(secPassword.isEmpty)
+        } footer: {
+            Text("Se descifra únicamente en el iPhone. Tu respaldo de Windows permanece intacto.")
+        }
+    }
+
+    private func secListing(_ collection: RemoteSecCollection) -> some View {
+        let entries = collection.children[browser.secPath.last?.id ?? collection.folder.id] ?? []
+        return Section("Colección .sec · solo lectura") {
+            if entries.isEmpty { Text("Carpeta vacía").foregroundStyle(.secondary) }
+            ForEach(entries) { item in
+                Button { browser.selectSec(item) } label: {
+                    HStack {
+                        Image(systemName: item.source.kind == .folder ? "folder.fill" :
+                            item.format.video ? "play.rectangle" : item.format.image ? "photo" : "doc")
+                            .foregroundStyle(item.source.kind == .folder ? Color.orange : accent)
+                        Text(verbatim: item.name).lineLimit(2).foregroundStyle(.primary)
+                        Spacer()
+                        if item.source.kind == .folder { Image(systemName: "chevron.right") }
+                        else { Text(ByteCountFormatter.string(fromByteCount: max(0, item.source.originalSize - Int64(SecCollectionCrypto.headerSize)), countStyle: .file)).font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+        } footer: {
+            Text("Los videos antiguos se verifican completos antes de permitir la reproducción por rangos; puede tardar en archivos grandes.")
         }
     }
 
@@ -534,6 +763,7 @@ struct TakopiRemoteVaultView: View {
 
     private func exit() {
         password = ""
+        secPassword = ""
         scanner = false
         browser.lock()
         dismiss()

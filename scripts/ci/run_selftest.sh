@@ -75,6 +75,7 @@ run_test PrivateVaultSelfTest \
   -swift-version 5 \
   -parse-as-library \
   SolidSecViewer/PrivateVaultCrypto.swift \
+  SolidSecViewer/SecCollectionCrypto.swift \
   SolidSecViewer/NikaidoTransferJournal.swift \
   scripts/SelfTest/PrivateVaultSelfTestMain.swift \
   -framework CryptoKit \

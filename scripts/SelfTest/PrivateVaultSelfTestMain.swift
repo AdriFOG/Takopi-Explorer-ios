@@ -220,6 +220,59 @@ struct PrivateVaultSelfTest {
                 throw PrivateSelfTestError.failed("Vista previa sin hash legacy válido")
             } catch PrivateVaultCryptoError.integrityMismatch {}
 
+            let verifiedRemoteHashes = try PrivateVaultCrypto.RandomAccessReader.verifiedRemoteFrameHashes(
+                remote: remoteSource, encryptedSize: Int64(ciphertext.count), key: key,
+                size: Int64(large.count), digest: largeHash)
+            try require(verifiedRemoteHashes == manifest.frameSHA256, "Remote legacy frame table differs")
+            do {
+                _ = try PrivateVaultCrypto.RandomAccessReader.verifiedRemoteFrameHashes(
+                    remote: remoteSource, encryptedSize: Int64(ciphertext.count), key: key,
+                    size: Int64(large.count), digest: Data(repeating: 0, count: 32))
+                throw PrivateSelfTestError.failed("Legacy video without valid authenticated digest")
+            } catch PrivateVaultCryptoError.integrityMismatch {}
+            let verifiedReader = try PrivateVaultCrypto.RandomAccessReader(remote: remoteSource,
+                encryptedSize: Int64(ciphertext.count), key: key,
+                expectedPlaintextSize: Int64(large.count), frameSHA256: verifiedRemoteHashes)
+            try require(try verifiedReader.read(offset: 32, length: 497) == large.subdata(in: 32..<529),
+                "Verified legacy remote offset differs")
+            verifiedReader.invalidate()
+
+            // A synthetic Solid Explorer collection inside the authenticated
+            // outer Vault. Neither password ever crosses the remote range source.
+            let secSalt = Data(repeating: 0x27, count: 16)
+            let secIV = Data(repeating: 0x41, count: 16)
+            let secKey = try SecCollectionCrypto.deriveKey(password: "nested-fixture", salt: secSalt)
+            let wrongSecKey = try SecCollectionCrypto.deriveKey(password: "wrong", salt: secSalt)
+            let markerName = SecCollectionCrypto.encodeBase64URL(try SecCollectionCrypto.aesCTR(
+                Data(".key".utf8), key: secKey, iv: secIV))
+            guard let markerBytes = SecCollectionCrypto.decodeBase64URL(markerName) else {
+                throw PrivateSelfTestError.failed("Invalid nested marker encoding")
+            }
+            try require(try SecCollectionCrypto.aesCTR(markerBytes, key: secKey, iv: secIV) == Data(".key".utf8), "Nested password rejected")
+            try require(try SecCollectionCrypto.aesCTR(markerBytes, key: wrongSecKey, iv: secIV) != Data(".key".utf8), "Wrong nested password accepted")
+            let nestedPlain = large
+            let doublePlain = secSalt + secIV + Data(repeating: 0, count: 4)
+                + (try SecCollectionCrypto.aesCTR(nestedPlain, key: secKey, iv: secIV))
+            let nestedSource = root.appendingPathComponent("nested.sec")
+            let nestedOuter = root.appendingPathComponent("nested.ssvb")
+            try doublePlain.write(to: nestedSource)
+            try PrivateVaultCrypto.encryptFile(source: nestedSource, destination: nestedOuter, key: key)
+            let outerBytes = try Data(contentsOf: nestedOuter)
+            let nestedRemote: PrivateVaultCrypto.RandomAccessReader.RangeSource = { off, count in
+                let start = Int(off); return outerBytes.subdata(in: start..<(start + count))
+            }
+            let nestedHashes = try PrivateVaultCrypto.RandomAccessReader.verifiedRemoteFrameHashes(
+                remote: nestedRemote, encryptedSize: Int64(outerBytes.count), key: key,
+                size: Int64(doublePlain.count), digest: Data(SHA256.hash(data: doublePlain)))
+            let nestedReader = try PrivateVaultCrypto.RandomAccessReader(remote: nestedRemote,
+                encryptedSize: Int64(outerBytes.count), key: key,
+                expectedPlaintextSize: Int64(doublePlain.count), frameSHA256: nestedHashes)
+            let nestedOffset = Int64(PrivateVaultCrypto.chunkSize - 31)
+            let chunk = try nestedReader.read(offset: nestedOffset + Int64(SecCollectionCrypto.headerSize), length: 277)
+            let clearRange = try SecCollectionCrypto.aesCTR(chunk, key: secKey, iv: secIV, streamOffset: nestedOffset)
+            try require(clearRange == nestedPlain.subdata(in: Int(nestedOffset)..<(Int(nestedOffset) + 277)), "Nested remote video seek differs")
+            nestedReader.invalidate()
+
             // StreamEncryptor must produce the same readable chunked format
             // even when writes arrive at awkward boundaries.
             let streamEncrypted = root.appendingPathComponent("stream.ssvb")

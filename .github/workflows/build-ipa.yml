@@ -70,6 +70,7 @@ jobs:
           python3 scripts/ci/test_vault_backup_bloombox_v01218.py
           python3 scripts/ci/test_bloombox_quick_install_v01219.py
           python3 scripts/ci/test_bottom_glass_minimal_v01220.py
+          python3 scripts/ci/test_remote_sec_contract.py
 
           if grep -R --line-number --fixed-strings "ContentUnavailableView" SolidSecViewer; then
             echo "ERROR: ContentUnavailableView requiere iOS 17+."

@@ -20,17 +20,25 @@ enum PrivateVaultVideoError: Error, LocalizedError {
     }
 }
 
+// Both local Vault videos and remote nested .sec videos expose verified ranges.
+protocol PrivateVaultVideoRangeReader: AnyObject, Sendable {
+    var plaintextSize: Int64 { get }
+    func read(offset: Int64, length: Int) throws -> Data
+    func invalidate()
+}
+extension PrivateVaultCrypto.RandomAccessReader: PrivateVaultVideoRangeReader {}
+
 final class PrivateVaultVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     let delegateQueue = DispatchQueue(
         label: "com.teamnikaido.nikaidoexplorer.vaultVideo",
         qos: .userInitiated
     )
 
-    private let reader: PrivateVaultCrypto.RandomAccessReader
+    private let reader: any PrivateVaultVideoRangeReader
     private let plaintextLength: Int64
     private var remoteFailure: (() -> Void)?
 
-    init(reader: PrivateVaultCrypto.RandomAccessReader, filename: String,
+    init(reader: any PrivateVaultVideoRangeReader, filename: String,
          failure: @escaping () -> Void) {
         self.reader = reader
         self.plaintextLength = reader.plaintextSize

@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [feature/takopi-remote-vault]
+    paths:
+      - "tools/TakopiPCBridge/*.py"
+      - ".github/workflows/takopi-pc-bridge.yml"
 
 permissions:
   contents: read
