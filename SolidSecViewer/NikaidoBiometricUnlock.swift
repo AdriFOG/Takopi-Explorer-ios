@@ -2,7 +2,7 @@ import Foundation
 @preconcurrency import LocalAuthentication
 import Security
 
-/// Cómo quiere el usuario desbloquear Nikaido Vault.
+/// Cómo quiere el usuario desbloquear Takopi Vault.
 /// - Primera vez: siempre contraseña.
 /// - Después de entrar, la app pregunta una sola vez: Face ID o contraseña.
 enum NikaidoUnlockMethod: String {
@@ -51,7 +51,7 @@ enum NikaidoBiometricEnableResult {
 enum NikaidoUnlockPreference {
     private static let methodKey = "NikaidoVault.unlockMethod.v1"
     private static let service = "com.teamnikaido.solidsecviewer.vault-unlock"
-    private static let account = "vault-password"
+    static let defaultAccount = "vault-password"
     private static let declinedKey = "NikaidoVault.faceIDOfferDeclined.v1"
 
     /// Si el usuario ya rechazó guardar la contraseña para Face ID, no se le
@@ -89,14 +89,17 @@ enum NikaidoUnlockPreference {
     /// por iOS y protegida por la biometría de este iPhone (solo en este
     /// dispositivo, no se sincroniza a iCloud). Nunca se guarda en texto plano
     /// fuera del Keychain.
-    static func enableBiometric(password: String) async -> NikaidoBiometricEnableResult {
+    static func enableBiometric(
+        password: String,
+        account: String = defaultAccount
+    ) async -> NikaidoBiometricEnableResult {
         guard biometricsAvailable else { return .unavailable }
 
         let confirmation: NikaidoBiometricEnableResult? = await withCheckedContinuation { continuation in
             let context = LAContext()
             context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: "Activar Face ID para Nikaido Vault"
+                localizedReason: "Activar Face ID para Takopi Vault"
             ) { success, error in
                 if success {
                     continuation.resume(returning: nil)
@@ -117,7 +120,7 @@ enum NikaidoUnlockPreference {
         if let confirmation { return confirmation }
 
         let status = await Task.detached(priority: .userInitiated) {
-            storePassword(password)
+            storePassword(password, account: account)
         }.value
 
         return status == errSecSuccess ? .enabled : .storeFailed(status)
@@ -130,7 +133,10 @@ enum NikaidoUnlockPreference {
 
     /// Pide Face ID y, solo si tiene éxito, lee la contraseña guardada en el
     /// Keychain con ese mismo contexto ya autenticado (sin pedir otra vez).
-    static func loadPassword(reason: String) async -> NikaidoBiometricLoadResult {
+    static func loadPassword(
+        reason: String,
+        account: String = defaultAccount
+    ) async -> NikaidoBiometricLoadResult {
         let context = LAContext()
         context.localizedFallbackTitle = "Usar contraseña"
 
@@ -199,8 +205,8 @@ enum NikaidoUnlockPreference {
         }
     }
 
-    private static func storePassword(_ password: String) -> OSStatus {
-        deleteStoredPassword()
+    private static func storePassword(_ password: String, account: String) -> OSStatus {
+        deleteStoredPassword(account: account)
 
         var accessError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
@@ -223,7 +229,7 @@ enum NikaidoUnlockPreference {
         return SecItemAdd(query as CFDictionary, nil)
     }
 
-    private static func deleteStoredPassword() {
+    static func deleteStoredPassword(account: String = defaultAccount) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -302,5 +308,50 @@ enum NikaidoFileAuth {
                 }
             }
         }
+    }
+}
+
+
+// MARK: - Face ID por colección .sec
+
+/// Qué colecciones .sec de la bóveda ya tienen su contraseña guardada para
+/// usar Face ID. La contraseña vive solo en el Llavero (cifrada por iOS).
+enum NikaidoSecFaceID {
+    private static let storeKey = "NikaidoVault.secFaceIDFolders.v1"
+
+    static func account(for id: UUID) -> String {
+        "sec-\(id.uuidString)"
+    }
+
+    static func isEnabled(_ id: UUID) -> Bool {
+        stored().contains(id.uuidString)
+    }
+
+    static func enable(_ id: UUID) {
+        var all = stored()
+        all.insert(id.uuidString)
+        UserDefaults.standard.set(Array(all), forKey: storeKey)
+    }
+
+    static func disable(_ id: UUID) {
+        var all = stored()
+        all.remove(id.uuidString)
+        UserDefaults.standard.set(Array(all), forKey: storeKey)
+        NikaidoUnlockPreference.deleteStoredPassword(account: account(for: id))
+    }
+
+    /// Backups contain no device Keychain secrets. Clear IDs from the old
+    /// vault when restoring a different set of encrypted collections.
+    static func clearAll() {
+        for text in stored() {
+            if let id = UUID(uuidString: text) {
+                NikaidoUnlockPreference.deleteStoredPassword(account: account(for: id))
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: storeKey)
+    }
+
+    private static func stored() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: storeKey) ?? [])
     }
 }

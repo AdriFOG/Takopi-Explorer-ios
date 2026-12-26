@@ -11,6 +11,7 @@ import UIKit
 enum ExplorerDropTarget {
     case folder(ExplorerFileItem, pane: Int)
     case pane(Int)
+    case vaultFolder(UUID)
     case location(ExplorerStorageLocation)
 }
 
@@ -54,12 +55,30 @@ final class ExplorerDragState: ObservableObject {
         let location: ExplorerStorageLocation
     }
 
+    private struct VaultFolderProbe {
+        weak var view: UIView?
+        let folderID: UUID
+    }
+
     private var folderProbes: [String: Probe] = [:]
     private var paneProbes: [Int: Probe] = [:]
     private var externalProbes: [String: ExternalProbe] = [:]
+    private var vaultFolderProbes: [String: VaultFolderProbe] = [:]
 
     static func folderKey(pane: Int, id: String) -> String {
         "\(pane)|\(id)"
+    }
+
+    static func vaultFolderKey(_ id: UUID) -> String {
+        "vault|\(id.uuidString)"
+    }
+
+    func registerVaultFolder(key: String, folderID: UUID, view: UIView?) {
+        if let view {
+            vaultFolderProbes[key] = VaultFolderProbe(view: view, folderID: folderID)
+        } else {
+            vaultFolderProbes.removeValue(forKey: key)
+        }
     }
 
     static func externalKey(_ id: UUID) -> String {
@@ -160,6 +179,8 @@ final class ExplorerDragState: ObservableObject {
             folderKey = Self.folderKey(pane: paneIndex, id: item.id)
         case .pane(let index)?:
             pane = index
+        case .vaultFolder(let folderID)?:
+            folderKey = Self.vaultFolderKey(folderID)
         case .location(let location)?:
             folderKey = Self.externalKey(location.id)
         case nil:
@@ -168,6 +189,9 @@ final class ExplorerDragState: ObservableObject {
 
         if highlightedFolderKey != folderKey {
             highlightedFolderKey = folderKey
+            if folderKey != nil {
+                NikaidoTheme.haptic(.light)
+            }
         }
 
         if highlightedPane != pane {
@@ -184,6 +208,15 @@ final class ExplorerDragState: ObservableObject {
 
             if view.convert(view.bounds, to: nil).contains(point) {
                 return .location(entry.location)
+            }
+        }
+
+        if sourcePane == 0 {
+            for entry in vaultFolderProbes.values {
+                guard let view = entry.view, view.window != nil else { continue }
+                if view.convert(view.bounds, to: nil).contains(point) {
+                    return .vaultFolder(entry.folderID)
+                }
             }
         }
 
@@ -316,6 +349,23 @@ extension View {
         )
     }
 
+    /// Cada carpeta cifrada es un destino distinto sin exponer su contenido.
+    @ViewBuilder
+    func explorerVaultFolderProbe(
+        _ state: ExplorerDragState,
+        entry: PrivateVaultEntry
+    ) -> some View {
+        if entry.kind == .folder && !entry.isSecCollectionFolder {
+            background(
+                ExplorerFrameProbe(key: ExplorerDragState.vaultFolderKey(entry.id)) { key, view in
+                    state.registerVaultFolder(key: key, folderID: entry.id, view: view)
+                }
+            )
+        } else {
+            self
+        }
+    }
+
     /// Marca todo un panel como destino posible de un arrastre.
     func explorerPaneProbe(
         _ state: ExplorerDragState,
@@ -340,14 +390,15 @@ struct ExplorerDragHandle: View {
         Image(systemName: "line.3.horizontal")
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(.tertiary)
-            .frame(width: 34, height: 40)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
             .gesture(dragGesture)
-            .accessibilityLabel("Arrastrar a una carpeta o al otro panel")
+            .accessibilityLabel("Mover archivo")
+            .accessibilityHint("Mantén presionado y arrastra hasta la carpeta o la bóveda")
     }
 
     private var dragGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.25)
+        LongPressGesture(minimumDuration: 0.18)
             .sequenced(
                 before: DragGesture(
                     minimumDistance: 0,
@@ -405,13 +456,21 @@ struct ExplorerDragGhostLayer: View {
             Image(systemName: first.systemImage)
                 .foregroundStyle(nikaidoAccent)
 
-            Text(
-                dragState.items.count == 1
-                ? first.name
-                : "\(dragState.items.count) elementos"
-            )
-            .font(.subheadline.weight(.medium))
-            .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(
+                    dragState.items.count == 1
+                    ? first.name
+                    : "\(dragState.items.count) elementos"
+                )
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                Text(dragState.highlightedPane != nil ? "Suelta aquí"
+                     : dragState.highlightedFolderKey != nil ? "Soltar en carpeta"
+                     : "Lleva al panel de destino")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -553,5 +612,124 @@ struct ExplorerExternalLocationCell: View {
                     lineWidth: 2
                 )
         )
+    }
+}
+
+
+// MARK: - Auto-scroll on drag near either panel edge
+
+/// A UIKit probe paired with both SwiftUI List and ScrollView. LiveContainer's
+/// custom handle gesture does not trigger UIKit's built-in drag autoscroll.
+struct ExplorerDragEdgeScroll: UIViewRepresentable {
+    @ObservedObject var state: ExplorerDragState
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        context.coordinator.host = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.host = uiView
+        context.coordinator.state = state
+        context.coordinator.setActive(state.isDragging)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.setActive(false)
+        coordinator.host = nil
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        weak var host: UIView?
+        weak var state: ExplorerDragState?
+        private var displayLink: CADisplayLink?
+
+        func setActive(_ active: Bool) {
+            if active, displayLink == nil {
+                let link = CADisplayLink(target: self, selector: #selector(tick))
+                link.preferredFramesPerSecond = 30
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            } else if !active {
+                displayLink?.invalidate()
+                displayLink = nil
+            }
+        }
+
+        @objc private func tick() {
+            guard let host, let window = host.window, let state,
+                  state.isDragging else {
+                setActive(false)
+                return
+            }
+
+            // Compare in the same window coordinates as DragGesture(.global).
+            let finger = state.pointer.location
+            let panelRect = host.convert(host.bounds, to: window)
+            guard panelRect.contains(finger) else { return }
+
+            let edge: CGFloat = 65
+            let distanceTop = finger.y - panelRect.minY
+            let distanceBottom = panelRect.maxY - finger.y
+            let step: CGFloat
+            if distanceTop < edge {
+                step = -max(3, (edge - distanceTop) * 0.30)
+            } else if distanceBottom < edge {
+                step = max(3, (edge - distanceBottom) * 0.30)
+            } else {
+                return
+            }
+
+            guard let scroll = nearestScrollView(to: host, panelRect: panelRect,
+                                                in: window) else { return }
+            let insets = scroll.adjustedContentInset
+            let minimum = -insets.top
+            let maximum = max(minimum, scroll.contentSize.height
+                              - scroll.bounds.height + insets.bottom)
+            let next = min(maximum, max(minimum, scroll.contentOffset.y + step))
+            if abs(next - scroll.contentOffset.y) > 0.1 {
+                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: next), animated: false)
+                // Folder hit-testing changes as the rows move underneath the finger.
+                state.move(to: finger)
+            }
+        }
+
+        private func nearestScrollView(to host: UIView, panelRect: CGRect,
+                                       in window: UIWindow) -> UIScrollView? {
+            // SwiftUI List and ScrollView are siblings of this background view.
+            var parent: UIView? = host.superview
+            while let view = parent {
+                let matches = scrollViews(in: view).filter { scroll in
+                    let frame = scroll.convert(scroll.bounds, to: window)
+                    return frame.intersects(panelRect)
+                        && frame.width >= panelRect.width * 0.75
+                        && frame.height >= panelRect.height * 0.65
+                        && scroll.contentSize.height > scroll.bounds.height + 1
+                }
+                if let closest = matches.min(by: { lhs, rhs in
+                    abs(lhs.bounds.height - panelRect.height)
+                    < abs(rhs.bounds.height - panelRect.height)
+                }) {
+                    return closest
+                }
+                parent = view.superview
+            }
+            return nil
+        }
+
+        private func scrollViews(in view: UIView) -> [UIScrollView] {
+            var result: [UIScrollView] = []
+            if let scroll = view as? UIScrollView { result.append(scroll) }
+            for child in view.subviews {
+                result.append(contentsOf: scrollViews(in: child))
+            }
+            return result
+        }
     }
 }

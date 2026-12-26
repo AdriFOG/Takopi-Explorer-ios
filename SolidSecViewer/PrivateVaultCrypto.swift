@@ -439,6 +439,66 @@ enum PrivateVaultCrypto {
         private var invalidated = false
 
         private let cache = NSCache<NSNumber, NSData>()
+        typealias RangeSource = (UInt64, Int) throws -> Data
+        private var remote: RangeSource?
+        private var lastRemoteFrame: (index: Int, data: Data)?
+
+        // SSVB0001 writes full frames except at EOF. Use the authenticated
+        // index to compute offsets, never a chain of untrusted length fields.
+        init(remote: @escaping RangeSource, encryptedSize: Int64, key: Data,
+             expectedPlaintextSize size: Int64, frameSHA256 hashes: [Data]) throws {
+            let chunk = PrivateVaultCrypto.chunkSize
+            guard key.count == PrivateVaultCrypto.keySize, size >= 0,
+                  size <= 500 * 1024 * 1024 * 1024,
+                  hashes.count == (Int(size) + chunk - 1) / chunk,
+                  hashes.allSatisfy({ $0.count == 32 }),
+                  encryptedSize == 12 + size + Int64(hashes.count) * 32,
+                  try remote(0, 12) == PrivateVaultCrypto.blobMagic
+                    + PrivateVaultCrypto.uint32Data(UInt32(chunk)) else {
+                throw PrivateVaultCryptoError.integrityMismatch
+            }
+            self.remote = remote
+            self.key = key
+            self.expectedPlaintextSize = size
+            self.frameSHA256 = hashes
+            self.encodedChunkSize = chunk
+            for i in hashes.indices {
+                let offset = i * chunk
+                frames.append(Frame(combinedOffset: UInt64(16 + i * (chunk + 32)),
+                                    combinedLength: min(chunk, Int(size) - offset) + 28,
+                                    plaintextOffset: Int64(offset),
+                                    plaintextLength: min(chunk, Int(size) - offset)))
+            }
+        }
+
+        // Only bounded non-video previews may use the legacy fallback.
+        // No plaintext escapes before authenticating the complete file.
+        static func legacyPreview(remote: RangeSource, encryptedSize: Int64,
+                                  key: Data, size: Int64, digest: Data) throws -> Data {
+            let chunk = PrivateVaultCrypto.chunkSize
+            guard (0...16_777_216).contains(size), digest.count == 32,
+                  encryptedSize == 12 + size + Int64((Int(size) + chunk - 1) / chunk) * 32,
+                  try remote(0, 12) == PrivateVaultCrypto.blobMagic
+                    + PrivateVaultCrypto.uint32Data(UInt32(chunk)) else {
+                throw PrivateVaultCryptoError.integrityMismatch
+            }
+            var result = Data()
+            var offset: UInt64 = 12
+            while result.count < Int(size) {
+                let count = min(chunk, Int(size) - result.count) + 28
+                let block = try remote(offset, count + 4)
+                guard block.count == count + 4,
+                      block.prefix(4) == PrivateVaultCrypto.uint32Data(UInt32(count)) else {
+                    throw PrivateVaultCryptoError.integrityMismatch
+                }
+                result.append(try PrivateVaultCrypto.openSmall(Data(block.dropFirst(4)), key: key))
+                offset += UInt64(block.count)
+            }
+            guard result.count == Int(size), Data(SHA256.hash(data: result)) == digest else {
+                throw PrivateVaultCryptoError.integrityMismatch
+            }
+            return result
+        }
 
         init(
             source: URL,
@@ -496,6 +556,8 @@ enum PrivateVaultCrypto {
             guard !invalidated else { return }
             invalidated = true
 
+            remote = nil
+            lastRemoteFrame = nil
             cache.removeAllObjects()
             try? handle?.close()
             handle = nil
@@ -525,7 +587,7 @@ enum PrivateVaultCrypto {
             lock.lock()
             defer { lock.unlock() }
 
-            guard !invalidated, handle != nil else {
+            guard !invalidated, handle != nil || remote != nil else {
                 throw PrivateVaultCryptoError.authenticationFailed
             }
 
@@ -679,19 +741,28 @@ enum PrivateVaultCrypto {
             guard
                 index >= 0,
                 index < frames.count,
-                index < frameSHA256.count,
-                let handle
+                index < frameSHA256.count
             else {
                 throw PrivateVaultCryptoError.unexpectedEOF
             }
 
             let frame = frames[index]
-            try handle.seek(toOffset: frame.combinedOffset)
-
-            let combined = try PrivateVaultCrypto.readExactly(
-                handle,
-                count: frame.combinedLength
-            )
+            let combined: Data
+            if let remote {
+                if let lastRemoteFrame, lastRemoteFrame.index == index {
+                    return lastRemoteFrame.data
+                }
+                let block = try remote(frame.combinedOffset - 4, frame.combinedLength + 4)
+                guard block.count == frame.combinedLength + 4,
+                      block.prefix(4) == PrivateVaultCrypto.uint32Data(UInt32(frame.combinedLength)) else {
+                    throw PrivateVaultCryptoError.integrityMismatch
+                }
+                combined = Data(block.dropFirst(4))
+            } else {
+                guard let handle else { throw PrivateVaultCryptoError.unexpectedEOF }
+                try handle.seek(toOffset: frame.combinedOffset)
+                combined = try PrivateVaultCrypto.readExactly(handle, count: frame.combinedLength)
+            }
 
             let actualFrameHash = Data(SHA256.hash(data: combined))
             guard actualFrameHash == frameSHA256[index] else {
@@ -707,6 +778,10 @@ enum PrivateVaultCrypto {
                 throw PrivateVaultCryptoError.integrityMismatch
             }
 
+            if remote != nil {
+                lastRemoteFrame = (index, plaintext)
+                return plaintext
+            }
             cache.setObject(
                 plaintext as NSData,
                 forKey: NSNumber(value: index),

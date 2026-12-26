@@ -190,7 +190,7 @@ El workflow de GitHub Actions hace:
 - Python `py_compile` con warnings tratados como error: OK
 - shell `bash -n`: OK
 - workflow YAML: OK
-- project audit: OK (**27 app Swift sources referenciados**) 
+- project audit: OK (**27 app Swift sources referenciados**)
 - security regression guards: OK
 - lifecycle guard: OK
 - video guard: OK

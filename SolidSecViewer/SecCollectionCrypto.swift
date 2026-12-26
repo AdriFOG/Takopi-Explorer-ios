@@ -246,6 +246,13 @@ enum SecCollectionCrypto {
         return output
     }
 
+    static func encodeBase64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
     static func decodeBase64URL(_ name: String) -> Data? {
         var encoded = name
             .replacingOccurrences(of: "-", with: "+")

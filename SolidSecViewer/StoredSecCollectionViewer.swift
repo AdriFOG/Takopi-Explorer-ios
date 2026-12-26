@@ -56,6 +56,17 @@ struct StoredSecCollectionItem: Identifiable, Hashable, Sendable {
     }
 }
 
+enum StoredSecRekeyError: LocalizedError {
+    case message(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .message(let text):
+            return text
+        }
+    }
+}
+
 @MainActor
 final class StoredSecCollectionSession: ObservableObject {
     @Published private(set) var items: [StoredSecCollectionItem] = []
@@ -191,6 +202,253 @@ final class StoredSecCollectionSession: ObservableObject {
         }
     }
 
+    /// Crea una copia de la colección re-cifrada con una contraseña nueva. La
+    /// original no se toca: solo se borra si el usuario lo decide después. Si
+    /// algo falla o se cancela, la copia incompleta se elimina.
+    func makeRekeyedCopy(
+        of folder: PrivateVaultEntry,
+        newPassword: String,
+        progress: @escaping @MainActor (Int, Int) -> Void
+    ) async throws -> PrivateVaultEntry {
+        guard isUnlocked, let privateVault else {
+            throw SecCollectionCryptoError.badPasswordOrUnsupported
+        }
+
+        let operation = operationGeneration
+        let oldKey = key
+        let oldSalt = salt
+        let oldIV = iv
+        let children = privateVault.children(of: folder.id)
+            .filter { $0.kind == .file }
+
+        // 1. Localizar el archivo .key y conservar el resto de su cabecera.
+        var keyEntryID: UUID?
+        var headerTail = Data(count: SecCollectionCrypto.headerSize - 32)
+
+        for entry in children where entry.originalSize == Int64(SecCollectionCrypto.headerSize) {
+            guard
+                let encryptedName = SecCollectionCrypto.decodeBase64URL(entry.name),
+                let nameData = try? SecCollectionCrypto.aesCTR(
+                    encryptedName,
+                    key: oldKey,
+                    iv: oldIV
+                ),
+                String(data: nameData, encoding: .utf8) == ".key"
+            else {
+                continue
+            }
+
+            let raw = try await privateVault.decryptFileDataAsync(
+                entry,
+                maxPlaintextBytes: 1024 * 1024
+            )
+
+            guard
+                raw.count == SecCollectionCrypto.headerSize,
+                raw.prefix(32) == oldSalt + oldIV
+            else {
+                continue
+            }
+
+            keyEntryID = entry.id
+            headerTail = Data(raw.suffix(SecCollectionCrypto.headerSize - 32))
+            break
+        }
+
+        guard let keyEntryID else {
+            throw SecCollectionCryptoError.badHeader
+        }
+
+        // 2. Sal, IV y clave nuevos.
+        let newSalt = try PrivateVaultCrypto.randomData(count: SecCollectionCrypto.saltSize)
+        let newIV = try PrivateVaultCrypto.randomData(count: SecCollectionCrypto.ivSize)
+        let newKey = try await Task.detached(priority: .userInitiated) {
+            try SecCollectionCrypto.deriveKey(password: newPassword, salt: newSalt)
+        }.value
+        let newHeader = newSalt + newIV + headerTail
+
+        // 3. Carpeta nueva junto a la original.
+        let parent = folder.parentID
+        let before = Set(privateVault.children(of: parent).map(\.id))
+
+        privateVault.errorMessage = nil
+        privateVault.createFolder(
+            name: Self.rekeyedFolderName(for: folder.name),
+            parentID: parent
+        )
+
+        if let message = privateVault.errorMessage {
+            throw StoredSecRekeyError.message(message)
+        }
+
+        guard let newFolder = privateVault.children(of: parent).first(where: {
+            !before.contains($0.id) && $0.kind == .folder
+        }) else {
+            throw StoredSecRekeyError.message(
+                "No se pudo crear la carpeta nueva en la bóveda."
+            )
+        }
+
+        let namesByID = Dictionary(
+            uniqueKeysWithValues: items.map { ($0.sourceEntry.id, $0.name) }
+        )
+
+        do {
+            for (index, entry) in children.enumerated() {
+                try Task.checkCancellation()
+
+                guard isUnlocked, operation == operationGeneration else {
+                    throw PrivateVaultError.locked
+                }
+
+                let plainName: String
+
+                if entry.id == keyEntryID {
+                    plainName = ".key"
+                } else if let known = namesByID[entry.id] {
+                    plainName = known
+                } else {
+                    throw StoredSecRekeyError.message(
+                        "Hay un archivo cuyo nombre no se puede leer; no se creó la copia."
+                    )
+                }
+
+                let encryptedName = try SecCollectionCrypto.aesCTR(
+                    Data(plainName.utf8),
+                    key: newKey,
+                    iv: newIV
+                )
+                let newName = SecCollectionCrypto.encodeBase64URL(encryptedName)
+
+                let workDirectory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(
+                        "NikaidoRekey-" + UUID().uuidString,
+                        isDirectory: true
+                    )
+                try FileManager.default.createDirectory(
+                    at: workDirectory,
+                    withIntermediateDirectories: true
+                )
+                defer { try? FileManager.default.removeItem(at: workDirectory) }
+
+                let output = workDirectory.appendingPathComponent(newName)
+
+                if entry.id == keyEntryID {
+                    try newHeader.write(
+                        to: output,
+                        options: [.atomic, .completeFileProtection]
+                    )
+                } else {
+                    let temporary = try await privateVault.makeTemporaryDecryptedCopy(
+                        of: entry
+                    )
+                    defer { privateVault.releaseTemporaryPlaintext(temporary) }
+
+                    try await Task.detached(priority: .userInitiated) {
+                        try Self.rekeyFile(
+                            input: temporary,
+                            output: output,
+                            oldSalt: oldSalt,
+                            oldIV: oldIV,
+                            oldKey: oldKey,
+                            newKey: newKey,
+                            newIV: newIV,
+                            newHeader: newHeader
+                        )
+                    }.value
+                }
+
+                privateVault.errorMessage = nil
+                await privateVault.importFiles(
+                    urls: [output],
+                    parentID: newFolder.id
+                )
+
+                if let message = privateVault.errorMessage {
+                    throw StoredSecRekeyError.message(message)
+                }
+
+                progress(index + 1, children.count)
+            }
+        } catch {
+            privateVault.delete(newFolder)
+            throw error
+        }
+
+        return newFolder
+    }
+
+    private static func rekeyedFolderName(for name: String) -> String {
+        let base = name.lowercased().hasSuffix(".sec")
+            ? String(name.dropLast(4))
+            : name
+
+        return base + " (nueva contraseña).sec"
+    }
+
+    /// Re-cifra un archivo .sec por bloques (sin cargarlo completo en memoria).
+    nonisolated private static func rekeyFile(
+        input: URL,
+        output: URL,
+        oldSalt: Data,
+        oldIV: Data,
+        oldKey: Data,
+        newKey: Data,
+        newIV: Data,
+        newHeader: Data
+    ) throws {
+        let reader = try FileHandle(forReadingFrom: input)
+        defer { try? reader.close() }
+
+        guard
+            let header = try reader.read(upToCount: SecCollectionCrypto.headerSize),
+            header.count == SecCollectionCrypto.headerSize,
+            header.prefix(32) == oldSalt + oldIV
+        else {
+            throw SecCollectionCryptoError.badHeader
+        }
+
+        guard FileManager.default.createFile(
+            atPath: output.path,
+            contents: nil,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        ) else {
+            throw StoredSecRekeyError.message("No se pudo crear un archivo temporal.")
+        }
+
+        let writer = try FileHandle(forWritingTo: output)
+        defer { try? writer.close() }
+
+        try writer.write(contentsOf: newHeader)
+
+        var offset: Int64 = 0
+
+        while true {
+            guard
+                let chunk = try reader.read(upToCount: 1_048_576),
+                !chunk.isEmpty
+            else {
+                break
+            }
+
+            let plain = try SecCollectionCrypto.aesCTR(
+                chunk,
+                key: oldKey,
+                iv: oldIV,
+                streamOffset: offset
+            )
+            let cipher = try SecCollectionCrypto.aesCTR(
+                plain,
+                key: newKey,
+                iv: newIV,
+                streamOffset: offset
+            )
+
+            try writer.write(contentsOf: cipher)
+            offset += Int64(chunk.count)
+        }
+    }
+
     func decrypt(
         _ item: StoredSecCollectionItem,
         maxPlaintextBytes: Int = 512 * 1024 * 1024
@@ -283,7 +541,7 @@ final class StoredSecCollectionSession: ObservableObject {
         }
 
         // Video poster frames are derived sensitive data. If one already exists,
-        // it is loaded from Nikaido Vault's AES-GCM encrypted thumbnail cache.
+        // it is loaded from Takopi Vault's AES-GCM encrypted thumbnail cache.
         if
             let cachedData = await privateVault.cachedThumbnailData(
                 for: item.sourceEntry
@@ -555,6 +813,15 @@ struct StoredSecFolderViewer: View {
     @State private var selectedItem: StoredSecCollectionItem?
     @State private var search = ""
     @State private var showHidden = false
+    @State private var showPasswordPanel = false
+    @State private var faceIDEnabled = false
+    @State private var isFaceIDBusy = false
+    @State private var showFaceIDOffer = false
+    @State private var pendingFaceIDPassword: String?
+    @State private var faceIDNotice: String?
+    @State private var showRekey = false
+
+    @Environment(\.nikaidoAccent) private var nikaidoAccent
 
     private var visibleItems: [StoredSecCollectionItem] {
         session.items.filter { item in
@@ -574,6 +841,35 @@ struct StoredSecFolderViewer: View {
             }
             .navigationTitle(folder.name)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if session.isUnlocked {
+                        Menu {
+                            Button {
+                                showRekey = true
+                            } label: {
+                                Label(
+                                    "Cambiar contraseña .sec",
+                                    systemImage: "key.horizontal"
+                                )
+                            }
+
+                            if faceIDEnabled {
+                                Button(role: .destructive) {
+                                    NikaidoSecFaceID.disable(folder.id)
+                                    faceIDEnabled = false
+                                } label: {
+                                    Label(
+                                        "Olvidar Face ID de esta colección",
+                                        systemImage: "faceid"
+                                    )
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Cerrar") {
                         session.lock()
@@ -587,6 +883,49 @@ struct StoredSecFolderViewer: View {
                 session: session,
                 item: item
             )
+        }
+        .sheet(isPresented: $showRekey) {
+            StoredSecRekeyView(
+                session: session,
+                privateVault: privateVault,
+                folder: folder
+            ) { deletedOriginal in
+                if deletedOriginal {
+                    selectedItem = nil
+                    session.lock()
+                    dismiss()
+                }
+            }
+        }
+        .alert(
+            "¿Usar Face ID para esta colección?",
+            isPresented: $showFaceIDOffer
+        ) {
+            Button("Guardar y usar Face ID") {
+                enableFaceID()
+            }
+
+            Button("Ahora no", role: .cancel) {
+                pendingFaceIDPassword = nil
+            }
+        } message: {
+            Text("La contraseña .sec se guarda cifrada y oculta en el Llavero de este iPhone, protegida por Face ID. La próxima vez podrás elegir Face ID o contraseña.")
+        }
+        .alert(
+            "Colección .sec",
+            isPresented: Binding(
+                get: { faceIDNotice != nil },
+                set: { if !$0 { faceIDNotice = nil } }
+            )
+        ) {
+            Button("Entendido", role: .cancel) {
+                faceIDNotice = nil
+            }
+        } message: {
+            Text(faceIDNotice ?? "")
+        }
+        .onAppear {
+            faceIDEnabled = NikaidoSecFaceID.isEnabled(folder.id)
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didEnterBackgroundNotification
@@ -620,62 +959,239 @@ struct StoredSecFolderViewer: View {
         }
     }
 
-    private var unlock: some View {
-        VStack(spacing: 16) {
-            Spacer()
+    private var passwordPanelVisible: Bool {
+        !faceIDEnabled || showPasswordPanel
+    }
 
-            Image(systemName: "lock.square.stack.fill")
-                .font(.system(size: 56))
-                .foregroundStyle(.secondary)
-
-            Text("Colección .sec cifrada")
-                .font(.title2.bold())
-
-            Text(
-                "Los archivos .sec permanecen guardados individualmente "
-                + "dentro de Nikaido Vault. Solo se descifra en RAM el archivo "
-                + "que necesitas abrir."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 28)
-
-            SecureField("Contraseña de formato .sec", text: $password)
-                .textContentType(.password)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .padding(.horizontal, 28)
-
-            Button("Abrir galería") {
-                Task {
-                    await session.unlock(
-                        folder: folder,
-                        privateVault: privateVault,
-                        password: password
+    private func secOptionCard(
+        symbol: String,
+        title: String,
+        subtitle: String,
+        isEnabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: symbol)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(isEnabled ? nikaidoAccent : Color.secondary)
+                    .frame(width: 46, height: 46)
+                    .background(
+                        Circle().fill(
+                            (isEnabled ? nikaidoAccent : Color.secondary).opacity(0.18)
+                        )
                     )
 
-                    if session.isUnlocked {
-                        password = ""
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 17, weight: .semibold))
+
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemBackground))
+            )
+            .opacity(isEnabled ? 1 : 0.6)
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+    }
+
+    private var unlock: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                Image(systemName: "lock.square.stack.fill")
+                    .font(.system(size: 38, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 88, height: 88)
+                    .background(
+                        RoundedRectangle(cornerRadius: 27, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [nikaidoAccent, nikaidoAccent.nikaidoDarkened(0.7)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                    )
+                    .shadow(color: nikaidoAccent.opacity(0.35), radius: 12, y: 7)
+                    .padding(.top, 16)
+
+                Text("Colección .sec cifrada")
+                    .font(.title2.bold())
+
+                Text(
+                    "Elige cómo abrirla. Los archivos siguen guardados "
+                    + "cifrados dentro de Takopi Vault y solo se descifra "
+                    + "en RAM el que necesitas."
+                )
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+
+                VStack(spacing: 10) {
+                    secOptionCard(
+                        symbol: "faceid",
+                        title: "Face ID",
+                        subtitle: faceIDEnabled
+                            ? "Abre con tu rostro"
+                            : "Se activa después de abrirla una vez con la contraseña",
+                        isEnabled: faceIDEnabled && !isFaceIDBusy && !session.isBusy
+                    ) {
+                        unlockWithFaceID()
+                    }
+
+                    secOptionCard(
+                        symbol: "key.fill",
+                        title: "Contraseña .sec",
+                        subtitle: "Escribe la contraseña de esta colección",
+                        isEnabled: !session.isBusy
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showPasswordPanel.toggle()
+                        }
                     }
                 }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(password.isEmpty || session.isBusy)
 
-            if session.isBusy {
-                ProgressView("Descifrando nombres…")
+                if passwordPanelVisible {
+                    VStack(spacing: 12) {
+                        SecureField("Contraseña de formato .sec", text: $password)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .nikaidoField()
+
+                        Button("Abrir galería") {
+                            submitPassword()
+                        }
+                        .buttonStyle(NikaidoPrimaryButtonStyle())
+                        .padding(.horizontal, -28)
+                        .disabled(password.isEmpty || session.isBusy)
+                    }
+                }
+
+                if session.isBusy || isFaceIDBusy {
+                    ProgressView("Descifrando nombres…")
+                }
+
+                if let error = session.errorMessage {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
+        }
+        .background(
+            LinearGradient(
+                colors: [
+                    nikaidoAccent.opacity(0.20),
+                    Color(uiColor: .systemBackground)
+                ],
+                startPoint: .top,
+                endPoint: .center
+            )
+            .ignoresSafeArea()
+        )
+    }
+
+    private func submitPassword() {
+        Task {
+            let typed = password
+
+            await session.unlock(
+                folder: folder,
+                privateVault: privateVault,
+                password: typed
+            )
+
+            if session.isUnlocked {
+                password = ""
+                showPasswordPanel = false
+
+                if !faceIDEnabled && NikaidoUnlockPreference.biometricsAvailable {
+                    pendingFaceIDPassword = typed
+                    showFaceIDOffer = true
+                }
+            }
+        }
+    }
+
+    private func unlockWithFaceID() {
+        guard faceIDEnabled, !isFaceIDBusy, !session.isBusy else { return }
+
+        isFaceIDBusy = true
+
+        Task { @MainActor in
+            let result = await NikaidoUnlockPreference.loadPassword(
+                reason: "Abrir \(folder.name)",
+                account: NikaidoSecFaceID.account(for: folder.id)
+            )
+
+            switch result {
+            case .success(let storedPassword):
+                await session.unlock(
+                    folder: folder,
+                    privateVault: privateVault,
+                    password: storedPassword
+                )
+
+                if !session.isUnlocked {
+                    NikaidoSecFaceID.disable(folder.id)
+                    faceIDEnabled = false
+                    showPasswordPanel = true
+                    session.errorMessage = nil
+                    faceIDNotice = "La contraseña guardada ya no abre esta colección. Escríbela otra vez."
+                }
+            case .cancelled:
+                break
+            case .fallback:
+                showPasswordPanel = true
+            case .invalidated:
+                NikaidoSecFaceID.disable(folder.id)
+                faceIDEnabled = false
+                showPasswordPanel = true
+                faceIDNotice = "Face ID cambió o ya no está disponible. Escribe la contraseña."
+            case .failed(let message):
+                showPasswordPanel = true
+                faceIDNotice = message
             }
 
-            if let error = session.errorMessage {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
-            }
+            isFaceIDBusy = false
+        }
+    }
 
-            Spacer()
+    private func enableFaceID() {
+        guard let typed = pendingFaceIDPassword else { return }
+        pendingFaceIDPassword = nil
+
+        Task { @MainActor in
+            let result = await NikaidoUnlockPreference.enableBiometric(
+                password: typed,
+                account: NikaidoSecFaceID.account(for: folder.id)
+            )
+
+            if case .enabled = result {
+                NikaidoSecFaceID.enable(folder.id)
+                faceIDEnabled = true
+            } else {
+                faceIDNotice = result.message
+            }
         }
     }
 
@@ -831,7 +1347,7 @@ struct StoredSecCollectionMediaViewer: View {
                 if let image {
                     ZoomableImage(image: image)
                 } else if let playback {
-                    VideoPlayer(player: playback.player)
+                    NikaidoSecureVideoView(player: playback.player, videoID: item.id)
                         .ignoresSafeArea()
                 } else if let errorText {
                     VStack(spacing: 12) {
@@ -872,6 +1388,9 @@ struct StoredSecCollectionMediaViewer: View {
 
             Button {
                 viewerIsActive = false
+                if let playback {
+                    NikaidoVideoResumeStore.capture(playback.player, id: item.id)
+                }
                 session.stopVideoPlayback(playback)
                 playback = nil
                 dismiss()
@@ -932,5 +1451,214 @@ struct StoredSecCollectionMediaViewer: View {
             session.stopVideoPlayback(playback)
             playback = nil
         }
+    }
+}
+
+
+// MARK: - Cambiar la contraseña de una colección .sec
+
+struct StoredSecRekeyView: View {
+    @ObservedObject var session: StoredSecCollectionSession
+    @ObservedObject var privateVault: PrivateVaultSession
+
+    let folder: PrivateVaultEntry
+    let onFinished: (Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.nikaidoAccent) private var nikaidoAccent
+
+    @State private var newPassword = ""
+    @State private var confirmPassword = ""
+    @State private var isRunning = false
+    @State private var done = 0
+    @State private var total = 0
+    @State private var errorText: String?
+    @State private var createdFolder: PrivateVaultEntry?
+    @State private var task: Task<Void, Never>?
+    @State private var confirmDelete = false
+
+    private var canStart: Bool {
+        !newPassword.isEmpty && newPassword == confirmPassword && !isRunning
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let createdFolder {
+                        finishedContent(createdFolder)
+                    } else {
+                        formContent
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle("Cambiar contraseña .sec")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(createdFolder == nil ? "Cancelar" : "Cerrar") {
+                        task?.cancel()
+                        onFinished(false)
+                        dismiss()
+                    }
+                }
+            }
+            .confirmationDialog(
+                "¿Borrar la colección anterior?",
+                isPresented: $confirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Borrar la anterior", role: .destructive) {
+                    deleteOriginal()
+                }
+
+                Button("Conservar ambas", role: .cancel) {}
+            } message: {
+                Text("La copia nueva ya abre con la contraseña nueva. La anterior se borra de la bóveda.")
+            }
+        }
+        .interactiveDismissDisabled(isRunning)
+    }
+
+    private var formContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Se crea una copia de la colección cifrada con la contraseña nueva. La original no se toca hasta que tú decidas borrarla.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            SecureField("Contraseña nueva", text: $newPassword)
+                .textContentType(.newPassword)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .nikaidoField()
+
+            SecureField("Repite la contraseña nueva", text: $confirmPassword)
+                .textContentType(.newPassword)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .nikaidoField()
+
+            if !confirmPassword.isEmpty && newPassword != confirmPassword {
+                Text("Las contraseñas no coinciden.")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if isRunning {
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(
+                        value: Double(done),
+                        total: Double(max(total, 1))
+                    )
+
+                    Text("Re-cifrando archivo \(done) de \(total)…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                    Button("Detener y descartar la copia", role: .destructive) {
+                        task?.cancel()
+                    }
+                }
+            }
+
+            if let errorText {
+                Text(errorText)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            Button("Crear copia con la contraseña nueva") {
+                start()
+            }
+            .buttonStyle(NikaidoPrimaryButtonStyle())
+            .padding(.horizontal, -28)
+            .disabled(!canStart)
+
+            Text("Mantén la app abierta mientras se re-cifra. Si la bloqueas o sales, la copia incompleta se descarta.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func finishedContent(_ created: PrivateVaultEntry) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 40, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 88, height: 88)
+                .background(
+                    RoundedRectangle(cornerRadius: 27, style: .continuous)
+                        .fill(nikaidoAccent)
+                )
+
+            Text("Copia creada")
+                .font(.title2.bold())
+
+            Text("“\(created.name)” abre con la contraseña nueva. Comprueba que se abre bien y luego decide qué hacer con la anterior.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            if NikaidoSecFaceID.isEnabled(folder.id) {
+                Text("Para usar Face ID en la copia nueva, ábrela una vez con su contraseña y acepta guardarla.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button("Borrar la colección anterior", role: .destructive) {
+                confirmDelete = true
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .buttonStyle(.bordered)
+
+            Button("Conservar ambas") {
+                onFinished(false)
+                dismiss()
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+        }
+    }
+
+    private func start() {
+        guard canStart else { return }
+
+        isRunning = true
+        errorText = nil
+        done = 0
+        total = 0
+
+        let password = newPassword
+
+        task = Task { @MainActor in
+            do {
+                let created = try await session.makeRekeyedCopy(
+                    of: folder,
+                    newPassword: password
+                ) { finished, count in
+                    done = finished
+                    total = count
+                }
+
+                createdFolder = created
+                newPassword = ""
+                confirmPassword = ""
+            } catch is CancellationError {
+                errorText = "Se detuvo y se descartó la copia."
+            } catch {
+                errorText = ExplorerErrorText.message(for: error)
+            }
+
+            isRunning = false
+        }
+    }
+
+    private func deleteOriginal() {
+        session.lock()
+        NikaidoSecFaceID.disable(folder.id)
+        privateVault.delete(folder)
+        onFinished(true)
+        dismiss()
     }
 }

@@ -76,6 +76,8 @@ struct ExplorerView: View {
     @State private var showFolderPicker = false
     @State private var showStorageLocations = false
     @State private var showSettings = false
+    @State private var showToolbox = false
+    @State private var pendingDrop: ExplorerDropRequest?
     @State private var showOperations = false
     @State private var showTrash = false
     @State private var showSMB = false
@@ -86,6 +88,8 @@ struct ExplorerView: View {
     @State private var renameText = ""
     @State private var pendingAction: ExplorerPendingAction?
     @State private var previewTarget: ExplorerPreviewTarget?
+    @State private var packageTarget: ExplorerPackageTarget?
+    @State private var regularVideoTarget: NikaidoRegularVideoTarget?
     @State private var shareURLs: [URL] = []
     @State private var showShareSheet = false
     @State private var archivePassword = ""
@@ -100,16 +104,21 @@ struct ExplorerView: View {
 
     /// El segundo panel solo aparece cuando lo necesitas.
     @State private var splitOpen = false
+    @State private var vaultPaneOpen = false
+    @State private var vaultSplitFolderID: UUID?
+    @State private var splitFraction: CGFloat = 0.5
     @State private var splitHint: String?
     @State private var showFileImporter = false
     @State private var editorTarget: ExplorerEditorTarget?
     @State private var showGlobalFiles = false
     @State private var globalInitialFilter: ExplorerGlobalFilter = .all
+    @State private var searchingPaneIndex: Int?
     @State private var handledLaunchID: UUID?
     @StateObject private var globalIndex = ExplorerGlobalIndex()
     @StateObject private var dragState = ExplorerDragState()
     @State private var infoTarget: ExplorerFileItem?
     @State private var vaultSendItems: [ExplorerFileItem] = []
+    @State private var vaultSendDestinationID: UUID?
     @State private var vaultSendPane = 0
     @State private var showVaultSendConfirm = false
     @State private var vaultNeedsUnlock = false
@@ -143,40 +152,33 @@ struct ExplorerView: View {
     private var explorerLayout: some View {
         GeometryReader { proxy in
             VStack(spacing: 0) {
-                explorerTopBar
 
                 if !splitOpen {
                     paneView(
                         active,
                         index: activePane
                     )
-                } else if proxy.size.width >= 700 {
-                    HStack(spacing: 0) {
-                        paneView(
-                            leftPane,
-                            index: 0
-                        )
-
-                        Divider()
-
-                        paneView(
-                            rightPane,
-                            index: 1
-                        )
-                    }
                 } else {
-                    VStack(spacing: 0) {
-                        paneView(
-                            leftPane,
-                            index: 0
-                        )
-
-                        Divider()
-
-                        paneView(
-                            rightPane,
-                            index: 1
-                        )
+                    ExplorerResizableSplit(fraction: $splitFraction) {
+                        paneView(leftPane, index: 0)
+                    } second: {
+                        if vaultPaneOpen {
+                            ExplorerVaultSplitPane(
+                                currentFolderID: $vaultSplitFolderID,
+                                dragState: dragState,
+                                onOpenFullVault: onOpenVault,
+                                onSwitchToFiles: showTwoFilePanes,
+                                onFilesDropped: { providers in
+                                    handleVaultDrop(providers)
+                                },
+                                onFilesDroppedToFolder: { providers, id in
+                                    handleVaultDrop(providers, destinationFolderID: id)
+                                }
+                            )
+                            .environmentObject(privateVault)
+                        } else {
+                            paneView(rightPane, index: 1)
+                        }
                     }
                 }
 
@@ -186,8 +188,8 @@ struct ExplorerView: View {
                 }
             }
             .background(Color(uiColor: .systemBackground))
-            .overlay(alignment: .bottomTrailing) {
-                floatingAddButton
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                explorerBottomDock
             }
             .overlay {
                 ExplorerDragGhostLayer(
@@ -243,6 +245,30 @@ struct ExplorerView: View {
                 }
             }
         }
+        .confirmationDialog(
+            "¿Qué deseas hacer al soltar?",
+            isPresented: Binding(
+                get: { pendingDrop != nil },
+                set: { if !$0 { pendingDrop = nil } }
+            )
+        ) {
+            Button("Mover") { executeDrop(moving: true) }
+            Button("Copiar") { executeDrop(moving: false) }
+            Button("Cancelar", role: .cancel) { pendingDrop = nil }
+        }
+        .sheet(isPresented: $showToolbox) {
+            NikaidoToolboxView(
+                left: active.currentURL,
+                right: splitOpen ? other.currentURL : nil,
+                selected: active.selectedItems.map(\.url),
+                onChanged: {
+                    Task {
+                        await leftPane.refresh()
+                        await rightPane.refresh()
+                    }
+                }
+            )
+        }
         .sheet(isPresented: $showSettings) {
             ExplorerSettingsView(
                 conflictPolicyRaw: $conflictPolicyRaw,
@@ -254,6 +280,9 @@ struct ExplorerView: View {
 
     private var vaultPresentedExplorer: some View {
         basicPresentedExplorer
+        .sheet(item: $regularVideoTarget) { target in
+            NikaidoRegularVideoPlayer(url: target.url)
+        }
         .sheet(item: $editorTarget) { target in
             ExplorerTextEditorView(
                 url: target.url,
@@ -278,22 +307,26 @@ struct ExplorerView: View {
 
             Button("Cancelar", role: .cancel) {}
         } message: {
-            Text("Desbloquea Nikaido Vault y vuelve a intentarlo. Los archivos se cifran dentro de la bóveda.")
+            Text("Desbloquea Takopi Vault y vuelve a intentarlo. Los archivos se cifran dentro de la bóveda.")
         }
         .confirmationDialog(
             "Mover a la bóveda",
             isPresented: $showVaultSendConfirm,
             titleVisibility: .visible
         ) {
+            Button("Cifrar y conservar originales") {
+                performSendToVault(deleteOriginals: false)
+            }
             Button("Cifrar y borrar originales", role: .destructive) {
-                performSendToVault()
+                performSendToVault(deleteOriginals: true)
             }
 
             Button("Cancelar", role: .cancel) {
                 vaultSendItems = []
+                vaultSendDestinationID = nil
             }
         } message: {
-            Text("Se cifran dentro de la bóveda y los originales se borran sin pasar por la papelera.")
+            Text("Destino: \(privateVault.folderName(vaultSendDestinationID)). Primero se cifran los archivos. Puedes conservar o borrar los originales.")
         }
         .alert(
             spaceNotice?.title ?? "Espacio",
@@ -354,6 +387,14 @@ struct ExplorerView: View {
         }
         .sheet(item: $previewTarget) { target in
             ExplorerPreviewSheet(url: target.url)
+        }
+        .sheet(item: $packageTarget) { target in
+            ExplorerPackageBrowserView(target: target) {
+                Task {
+                    await leftPane.refresh()
+                    await rightPane.refresh()
+                }
+            }
         }
         .sheet(isPresented: $showShareSheet) {
             ExplorerShareSheet(urls: shareURLs)
@@ -454,7 +495,7 @@ struct ExplorerView: View {
             }
         } message: {
             Text(
-                "Los elementos seleccionados se moverán a la Papelera de Nikaido. "
+                "Los elementos seleccionados se moverán a la Papelera de Takopi. "
                 + "Podrás restaurarlos o deshacer la última eliminación."
             )
         }
@@ -487,7 +528,7 @@ struct ExplorerView: View {
             )
         }
         .alert(
-            "Nikaido Explorer",
+            "Takopi Explorer",
             isPresented: Binding(
                 get: { globalError != nil },
                 set: {
@@ -556,88 +597,62 @@ struct ExplorerView: View {
             showGlobalFiles = true
         case .settings:
             showSettings = true
+        case .smb:
+            showSMB = true
         }
     }
 
-    private var explorerTopBar: some View {
-        HStack(spacing: 2) {
-            Button {
-                onOpenHome()
-            } label: {
-                Image(systemName: "house")
-            }
-            .buttonStyle(NikaidoIconButtonStyle())
-            .accessibilityLabel("Inicio")
-
-            Button {
-                showStorageLocations = true
-            } label: {
-                HStack(spacing: 5) {
-                    Text(
-                        active.location?.name
-                        ?? "Elegir almacenamiento"
-                    )
-                    .font(.title3.weight(.semibold))
-                    .lineLimit(1)
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dispositivos de almacenamiento")
-
-            Spacer()
-
-            if isOperating || operationQueue.isRunning {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.trailing, 4)
-            }
-
-            if operationQueue.activeCount > 0 {
+    private var explorerBottomDock: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 0) {
                 Button {
-                    showOperations = true
+                    onOpenHome()
                 } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "list.bullet.rectangle")
-                        Text("\(operationQueue.activeCount)")
-                            .font(.system(size: 8, weight: .bold))
-                            .padding(3)
-                            .background(nikaidoAccent, in: Circle())
-                            .foregroundStyle(.white)
-                            .offset(x: 6, y: -6)
-                    }
+                    Image(systemName: "house")
                 }
-                .buttonStyle(NikaidoIconButtonStyle())
-                .accessibilityLabel("Cola de operaciones")
-            }
+                .accessibilityLabel("Inicio")
 
-            if trash.canUndo {
                 Button {
-                    operationQueue.enqueue(title: "Deshacer eliminación", kind: .restore) {
-                        try await trash.undoLast()
-                        await leftPane.refresh()
-                        await rightPane.refresh()
+                    if active.canGoBack {
+                        active.goBack()
+                    } else if active.canGoUp {
+                        active.goUp()
                     }
                 } label: {
-                    Image(systemName: "arrow.uturn.backward")
+                    Image(systemName: "chevron.left")
                 }
-                .buttonStyle(NikaidoIconButtonStyle())
-                .accessibilityLabel("Deshacer última eliminación")
-            }
+                .disabled(!active.canGoBack && !active.canGoUp)
+                .accessibilityLabel("Volver a la carpeta anterior")
 
-            Button {
-                toggleSplit()
-            } label: {
-                Image(systemName: splitOpen ? "rectangle" : "rectangle.split.1x2")
-            }
-            .buttonStyle(NikaidoIconButtonStyle(prominent: splitOpen))
-            .accessibilityLabel(splitOpen ? "Cerrar segundo panel" : "Abrir segundo panel")
+                Button {
+                    toggleSplit()
+                } label: {
+                    Image(systemName: splitOpen ? "rectangle" : "rectangle.split.1x2")
+                }
+                .accessibilityLabel(splitOpen ? "Un solo panel" : "Dividir pantalla")
+
+                Button {
+                    if vaultPaneOpen {
+                        showTwoFilePanes()
+                    } else {
+                        openVaultSplit()
+                    }
+                    NikaidoTheme.haptic(.light)
+                } label: {
+                    Image(systemName: vaultPaneOpen ? "lock.open.fill" : "lock.shield")
+                        .foregroundStyle(vaultPaneOpen ? nikaidoAccent : .primary)
+                }
+                .accessibilityLabel(vaultPaneOpen
+                    ? "Volver a dos paneles de archivos"
+                    : "Abrir Takopi Vault en pantalla dividida")
+                .accessibilityHint("Alterna entre archivos y bóveda sin salir de Liquid Glass")
 
             Menu {
+                Button {
+                    showToolbox = true
+                } label: {
+                    Label("Herramientas avanzadas", systemImage: "wrench.and.screwdriver")
+                }
                 Button {
                     globalInitialFilter = .all
                     showGlobalFiles = true
@@ -646,6 +661,54 @@ struct ExplorerView: View {
                         "Todos los archivos",
                         systemImage: "square.stack"
                     )
+                }
+
+                Section("Navegación") {
+                    Button {
+                        searchingPaneIndex = activePane
+                    } label: {
+                        Label("Buscar en carpeta", systemImage: "magnifyingglass")
+                    }
+
+                    Button {
+                        active.goForward()
+                    } label: {
+                        Label("Adelante", systemImage: "chevron.right")
+                    }
+                    .disabled(!active.canGoForward)
+
+                    Button {
+                        active.goUp()
+                    } label: {
+                        Label("Carpeta superior", systemImage: "arrow.up")
+                    }
+                    .disabled(!active.canGoUp)
+
+                    Button {
+                        active.viewMode = active.viewMode == .list ? .grid : .list
+                    } label: {
+                        Label("Cambiar vista", systemImage: "square.grid.2x2")
+                    }
+
+                    if trash.canUndo {
+                        Button {
+                            operationQueue.enqueue(title: "Deshacer eliminación", kind: .restore) {
+                                try await trash.undoLast()
+                                await leftPane.refresh()
+                                await rightPane.refresh()
+                            }
+                        } label: {
+                            Label("Deshacer última eliminación", systemImage: "arrow.uturn.backward")
+                        }
+                    }
+
+                    if operationQueue.activeCount > 0 {
+                        Button {
+                            showOperations = true
+                        } label: {
+                            Label("Cola de operaciones", systemImage: "list.bullet.rectangle")
+                        }
+                    }
                 }
 
                 Section("Archivos") {
@@ -798,7 +861,7 @@ struct ExplorerView: View {
                     }
                 }
 
-                Section("Nikaido") {
+                Section("Takopi") {
                     Button {
                         showSMB = true
                     } label: {
@@ -830,9 +893,22 @@ struct ExplorerView: View {
                         onOpenVault()
                     } label: {
                         Label(
-                            "Nikaido Vault",
+                            "Takopi Vault",
                             systemImage: "lock.square.stack.fill"
                         )
+                    }
+
+                    Button {
+                        openVaultSplit()
+                    } label: {
+                        Label("Bóveda en pantalla dividida", systemImage: "rectangle.split.2x1")
+                    }
+                    if vaultPaneOpen {
+                        Button {
+                            showTwoFilePanes()
+                        } label: {
+                            Label("Dos paneles de archivos", systemImage: "folder.badge.gearshape")
+                        }
                     }
 
                     Button {
@@ -865,12 +941,19 @@ struct ExplorerView: View {
             } label: {
                 Image(systemName: "ellipsis")
             }
-            .buttonStyle(NikaidoIconButtonStyle())
             .accessibilityLabel("Acciones")
+            }
+            .buttonStyle(NikaidoGlassActionStyle())
+            .padding(.horizontal, 4)
+            .padding(.vertical, 5)
+            .modifier(NikaidoGlassCapsule())
+
+            // Independiente de la cápsula: acción principal claramente separada.
+            floatingAddButton
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
     }
 
     /// Abre la carpeta de origen de un resultado del filtro global.
@@ -934,7 +1017,8 @@ struct ExplorerView: View {
 
     private func requestSendToVault(
         _ items: [ExplorerFileItem],
-        paneIndex: Int
+        paneIndex: Int,
+        destinationFolderID: UUID? = nil
     ) {
         guard !items.isEmpty else { return }
 
@@ -945,35 +1029,43 @@ struct ExplorerView: View {
 
         vaultSendItems = items
         vaultSendPane = paneIndex
+        vaultSendDestinationID = destinationFolderID
         showVaultSendConfirm = true
     }
 
-    private func performSendToVault() {
+    private func performSendToVault(deleteOriginals: Bool) {
         let items = vaultSendItems
         let sourcePane = pane(at: vaultSendPane)
+        let destinationID = vaultSendDestinationID
 
         vaultSendItems = []
+        vaultSendDestinationID = nil
 
         guard let root = sourcePane.location?.rootURL, !items.isEmpty else {
             return
         }
 
         let title = items.count == 1
-            ? "Mover \(items[0].name) a la bóveda"
-            : "Mover \(items.count) elementos a la bóveda"
+            ? "\(deleteOriginals ? "Mover" : "Copiar") \(items[0].name) a la bóveda"
+            : "\(deleteOriginals ? "Mover" : "Copiar") \(items.count) elementos a la bóveda"
 
         let vault = privateVault
 
-        operationQueue.enqueue(title: title, kind: .move) {
+        operationQueue.enqueue(title: title, kind: deleteOriginals ? .move : .copy) {
             for item in items {
+                try ExplorerFileEngine.ensureInsideRoot(item.url, root: root)
+                guard vault.isUnlocked else { throw PrivateVaultError.locked }
                 try await ExplorerVaultBridge.send(
                     item.url,
                     into: vault,
-                    parentID: nil
+                    parentID: destinationID
                 )
             }
 
-            try await ExplorerFileEngine.delete(items, root: root)
+            if deleteOriginals {
+                guard vault.isUnlocked else { throw PrivateVaultError.locked }
+                try await ExplorerFileEngine.delete(items, root: root)
+            }
             await sourcePane.refresh()
         }
     }
@@ -982,9 +1074,39 @@ struct ExplorerView: View {
         if splitOpen {
             withAnimation(.easeInOut(duration: 0.2)) {
                 splitOpen = false
+                vaultPaneOpen = false
+                vaultSplitFolderID = nil
             }
         } else {
             openSplit()
+        }
+    }
+
+    /// El segundo panel es una vista de la sesión cifrada, NO una carpeta
+    /// con archivos descifrados. El original nunca se borra sin confirmación.
+    private func openVaultSplit() {
+        if activePane == 1, let location = rightPane.location,
+           let folder = rightPane.currentURL {
+            leftPane.openLocation(location, folderURL: folder)
+        }
+        activePane = 0
+        vaultSplitFolderID = nil
+        withAnimation(.easeInOut(duration: 0.2)) {
+            vaultPaneOpen = true
+            splitOpen = true
+        }
+    }
+
+    private func showTwoFilePanes() {
+        vaultSplitFolderID = nil
+        if let location = leftPane.location,
+           let folder = leftPane.currentURL,
+           rightPane.currentURL == nil {
+            rightPane.openLocation(location, folderURL: folder)
+        }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            vaultPaneOpen = false
+            splitOpen = true
         }
     }
 
@@ -1062,14 +1184,32 @@ struct ExplorerView: View {
             paneIndex: index,
             isActive: activePane == index,
             showsActiveMarker: splitOpen,
+            showSearch: Binding(
+                get: { searchingPaneIndex == index },
+                set: { searchingPaneIndex = $0 ? index : nil }
+            ),
             onActivate: {
                 activePane = index
             },
             onOpenFile: { item in
                 activePane = index
 
-                if ExplorerTextEditorView.canEdit(item) {
+                if ExplorerPackageArchive.recognizes(item.url),
+                   let root = pane.location?.rootURL,
+                   let dir = pane.currentURL {
+                    let alternate = index == 0 ? rightPane : leftPane
+                    packageTarget = ExplorerPackageTarget(
+                        url: item.url,
+                        sourceRoot: root,
+                        destinationDirectory: dir,
+                        destinationRoot: root,
+                        otherDirectory: splitOpen ? alternate.currentURL : nil,
+                        otherRoot: splitOpen ? alternate.location?.rootURL : nil
+                    )
+                } else if ExplorerTextEditorView.canEdit(item) {
                     openEditor(item, paneIndex: index)
+                } else if NikaidoRegularVideoPlayer.supports(item) {
+                    regularVideoTarget = NikaidoRegularVideoTarget(url: item.url)
                 } else {
                     previewTarget = ExplorerPreviewTarget(url: item.url)
                 }
@@ -1104,6 +1244,17 @@ struct ExplorerView: View {
             },
             onShare: { item in
                 activePane = index
+                shareURLs = [item.url]
+                showShareSheet = true
+            },
+            onInstallIPA: { item in
+                guard !item.isDirectory,
+                      ["ipa", "tipa"].contains(item.url.pathExtension.lowercased())
+                else { return }
+                activePane = index
+                // BloomBox Share Extension imports the IPA with a security-
+                // scoped bookmark. Passing a sandbox file:// URL directly to
+                // livecontainer://install would be inaccessible in BloomBox.
                 shareURLs = [item.url]
                 showShareSheet = true
             },
@@ -1162,46 +1313,50 @@ struct ExplorerView: View {
         )
     }
 
+    // No se usan botones con texto aquí: se ajusta a iPhone mini,
+    // al panel dividido y a tamaños de letra grandes sin saltos de línea.
     private var selectionToolbar: some View {
-        HStack(spacing: 8) {
-            Text(
-                "\(active.selectedItems.count) seleccionado(s)"
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-
-            Spacer()
+        HStack(spacing: 7) {
+            TakopiSelectionCount(count: active.selectedItems.count)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
-                active.selectAll()
+                if !active.items.isEmpty,
+                   active.selectedIDs.count == active.items.count {
+                    active.clearSelection()
+                } else {
+                    active.selectAll()
+                }
+                NikaidoTheme.haptic(.light)
             } label: {
-                Image(systemName: "checkmark.circle")
-            }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Seleccionar todo")
-
-            Button {
-                requestTransfer(
-                    active.selectedItems,
-                    fromPane: activePane,
-                    moving: false
+                TakopiSelectionActionIcon(
+                    systemName: !active.items.isEmpty &&
+                        active.selectedIDs.count == active.items.count
+                        ? "checkmark.circle.fill" : "checkmark.circle"
                 )
-            } label: {
-                Label("Copiar", systemImage: "doc.on.doc")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                !active.items.isEmpty && active.selectedIDs.count == active.items.count
+                ? "Deseleccionar todos" : "Seleccionar todos"
+            )
+
+            Button {
+                requestTransfer(active.selectedItems, fromPane: activePane, moving: false)
+            } label: {
+                TakopiSelectionActionIcon(systemName: "doc.on.doc")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Copiar seleccionados")
             .disabled(active.selectedItems.isEmpty)
 
             Button {
-                requestTransfer(
-                    active.selectedItems,
-                    fromPane: activePane,
-                    moving: true
-                )
+                requestTransfer(active.selectedItems, fromPane: activePane, moving: true)
             } label: {
-                Label("Mover", systemImage: "arrow.right.square")
+                TakopiSelectionActionIcon(systemName: "folder.fill", prominent: true)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Mover seleccionados")
             .disabled(active.selectedItems.isEmpty)
 
             Menu {
@@ -1213,39 +1368,31 @@ struct ExplorerView: View {
                 }
 
                 Button {
-                    compress(
-                        active.selectedItems,
-                        paneIndex: activePane
-                    )
+                    compress(active.selectedItems, paneIndex: activePane)
                 } label: {
                     Label("Comprimir ZIP", systemImage: "archivebox")
                 }
 
                 Button {
-                    requestSendToVault(
-                        active.selectedItems,
-                        paneIndex: activePane
-                    )
+                    requestSendToVault(active.selectedItems, paneIndex: activePane)
                 } label: {
                     Label("Mover a la bóveda", systemImage: "lock.shield")
                 }
 
                 Button(role: .destructive) {
-                    requestDelete(
-                        active.selectedItems,
-                        paneIndex: activePane
-                    )
+                    requestDelete(active.selectedItems, paneIndex: activePane)
                 } label: {
                     Label("Eliminar", systemImage: "trash")
                 }
             } label: {
-                Image(systemName: "ellipsis")
+                TakopiSelectionActionIcon(systemName: "ellipsis")
             }
-            .buttonStyle(.bordered)
+            .accessibilityLabel("Más acciones para seleccionados")
             .disabled(active.selectedItems.isEmpty)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 7)
+        .background(Color(uiColor: .systemBackground))
     }
 
     private func pane(at index: Int) -> ExplorerPaneState {
@@ -1295,17 +1442,11 @@ struct ExplorerView: View {
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 54, height: 54)
-                .background(Circle().fill(nikaidoAccent))
-                .shadow(
-                    color: .black.opacity(0.18),
-                    radius: 8,
-                    y: 4
-                )
+                .modifier(NikaidoGlassFloatingCircle(tint: nikaidoAccent))
         }
         .disabled(!canCreate)
         .opacity(canCreate ? 1 : 0.4)
-        .padding(.trailing, 18)
-        .padding(.bottom, active.selectionMode ? 74 : 18)
+        .padding(.horizontal, 3)
     }
 
     private func createNewItem() {
@@ -1538,12 +1679,61 @@ struct ExplorerView: View {
     /// Soltar con el asa de arrastre: sobre una carpeta o sobre el otro panel.
     private func performDrop(_ request: ExplorerDropRequest) {
         switch request.target {
+        case .vaultFolder(let id) where splitOpen && vaultPaneOpen && request.sourcePane == 0:
+            requestSendToVault(request.items, paneIndex: 0, destinationFolderID: id)
+        case .pane(let index) where index == 1 && splitOpen && vaultPaneOpen
+                                    && request.sourcePane == 0:
+            requestSendToVault(
+                request.items,
+                paneIndex: request.sourcePane,
+                destinationFolderID: vaultSplitFolderID
+            )
+        default:
+            pendingDrop = request
+        }
+    }
+
+    /// Arrastre nativo opcional, usa el mismo token seguro que Takopi Files.
+    private func handleVaultDrop(
+        _ providers: [NSItemProvider],
+        destinationFolderID: UUID? = nil
+    ) -> Bool {
+        guard splitOpen, vaultPaneOpen, privateVault.isUnlocked else { return false }
+        Task {
+            do {
+                let payload = try await ExplorerDragPayload.load(from: providers)
+                guard payload.sourcePane == 0 else { return }
+                let urlSet = Set(payload.urls)
+                let items = leftPane.items.filter { urlSet.contains($0.url.absoluteString) }
+                guard items.count == urlSet.count, !items.isEmpty else {
+                    globalError = "No se encontraron todos los archivos originales del arrastre."
+                    return
+                }
+                requestSendToVault(
+                    items,
+                    paneIndex: 0,
+                    destinationFolderID: destinationFolderID ?? vaultSplitFolderID
+                )
+            } catch {
+                globalError = ExplorerErrorText.message(for: error)
+            }
+        }
+        return true
+    }
+
+    private func executeDrop(moving: Bool) {
+        guard let request = pendingDrop else { return }
+        pendingDrop = nil
+        switch request.target {
+        case .vaultFolder(let folderID):
+            guard vaultPaneOpen, splitOpen, request.sourcePane == 0 else { return }
+            requestSendToVault(request.items, paneIndex: 0, destinationFolderID: folderID)
         case .folder(let folder, let paneIndex):
             moveItems(
                 request.items,
                 fromPane: request.sourcePane,
                 intoFolder: folder.url,
-                destinationPane: paneIndex
+                destinationPane: paneIndex, moving: moving
             )
         case .pane(let paneIndex):
             guard
@@ -1557,14 +1747,14 @@ struct ExplorerView: View {
                 request.items,
                 fromPane: request.sourcePane,
                 intoFolder: destination,
-                destinationPane: paneIndex
+                destinationPane: paneIndex, moving: moving
             )
         case .location(let location):
             moveItems(
                 request.items,
                 fromPane: request.sourcePane,
                 intoFolder: location.rootURL,
-                destinationRoot: location.rootURL
+                destinationRoot: location.rootURL, moving: moving
             )
         }
     }
@@ -1574,7 +1764,8 @@ struct ExplorerView: View {
         _ items: [ExplorerFileItem],
         fromPane sourceIndex: Int,
         intoFolder destinationDirectory: URL,
-        destinationPane destinationIndex: Int
+        destinationPane destinationIndex: Int,
+        moving: Bool = true
     ) {
         guard let destinationRoot = pane(at: destinationIndex).location?.rootURL else {
             globalError = "Abre una ubicación en ambos paneles primero."
@@ -1585,7 +1776,8 @@ struct ExplorerView: View {
             items,
             fromPane: sourceIndex,
             intoFolder: destinationDirectory,
-            destinationRoot: destinationRoot
+            destinationRoot: destinationRoot,
+            moving: moving
         )
     }
 
@@ -1594,7 +1786,8 @@ struct ExplorerView: View {
         _ items: [ExplorerFileItem],
         fromPane sourceIndex: Int,
         intoFolder destinationDirectory: URL,
-        destinationRoot: URL
+        destinationRoot: URL,
+        moving: Bool = true
     ) {
         let sourcePane = pane(at: sourceIndex)
 
@@ -1631,21 +1824,25 @@ struct ExplorerView: View {
 
         let folderName = destinationDirectory.lastPathComponent
         let title = movable.count == 1
-            ? "Mover \(movable[0].name) a \(folderName)"
-            : "Mover \(movable.count) elementos a \(folderName)"
+            ? "\(moving ? "Mover" : "Copiar") \(movable[0].name) a \(folderName)"
+            : "\(moving ? "Mover" : "Copiar") \(movable.count) elementos a \(folderName)"
 
         operationQueue.enqueue(
             title: title,
-            kind: .move,
+            kind: moving ? .move : .copy,
             totalUnits: movable.count
         ) {
-            try await ExplorerFileEngine.move(
-                movable,
-                sourceRoot: sourceRoot,
-                to: destinationDirectory,
-                destinationRoot: destinationRoot,
-                conflictPolicy: conflictPolicy
-            )
+            if moving {
+                try await ExplorerFileEngine.move(
+                    movable, sourceRoot: sourceRoot, to: destinationDirectory,
+                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy
+                )
+            } else {
+                try await ExplorerFileEngine.copy(
+                    movable, sourceRoot: sourceRoot, to: destinationDirectory,
+                    destinationRoot: destinationRoot, conflictPolicy: conflictPolicy
+                )
+            }
             await leftPane.refresh()
             await rightPane.refresh()
         }
@@ -1748,6 +1945,7 @@ struct ExplorerPaneView: View {
     let paneIndex: Int
     let isActive: Bool
     let showsActiveMarker: Bool
+    @Binding var showSearch: Bool
     let onActivate: () -> Void
     let onOpenFile: (ExplorerFileItem) -> Void
     let onRename: (ExplorerFileItem) -> Void
@@ -1755,6 +1953,7 @@ struct ExplorerPaneView: View {
     let onCopyToOther: (ExplorerFileItem) -> Void
     let onMoveToOther: (ExplorerFileItem) -> Void
     let onShare: (ExplorerFileItem) -> Void
+    let onInstallIPA: (ExplorerFileItem) -> Void
     let onExtract: (ExplorerFileItem) -> Void
     let onCompress: (ExplorerFileItem) -> Void
     let onFavorite: (ExplorerFileItem) -> Void
@@ -1788,15 +1987,12 @@ struct ExplorerPaneView: View {
     }
 
     @State private var isDropTargeted = false
-    @State private var showSearch = false
     @AppStorage("NikaidoExplorer.showMediaThumbnails")
     private var showMediaThumbnails = true
 
     var body: some View {
         VStack(spacing: 0) {
             paneHeader
-
-            Divider()
 
             if pane.isLoading && pane.items.isEmpty {
                 Spacer()
@@ -1830,122 +2026,50 @@ struct ExplorerPaneView: View {
         }
     }
 
+    // Un solo encabezado para cada panel: nombre/ruta sin botones duplicados.
     private var paneHeader: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                if pane.location?.kind == .authorized {
-                    Button {
-                        onActivate()
-                        onGoHome()
-                    } label: {
-                        Image(systemName: "house")
-                    }
-                    .buttonStyle(NikaidoIconButtonStyle())
-                    .accessibilityLabel("Inicio")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Text(pane.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 3)
+                Button(pane.selectionMode ? "Listo" : "Seleccionar") {
+                    onActivate()
+                    pane.selectionMode.toggle()
+                    if !pane.selectionMode { pane.clearSelection() }
+                    NikaidoTheme.haptic(.light)
                 }
-
-                if pane.canGoBack {
-                    Button {
-                        onActivate()
-                        pane.goBack()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .buttonStyle(NikaidoIconButtonStyle())
-                    .accessibilityLabel("Atrás")
-                }
-
-                if pane.canGoForward {
-                    Button {
-                        onActivate()
-                        pane.goForward()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .buttonStyle(NikaidoIconButtonStyle())
-                    .accessibilityLabel("Adelante")
-                }
-
-                if pane.canGoUp {
-                    Button {
-                        onActivate()
-                        pane.goUp()
-                    } label: {
-                        Image(systemName: "arrow.up")
-                    }
-                    .buttonStyle(NikaidoIconButtonStyle())
-                    .accessibilityLabel("Subir una carpeta")
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(pane.title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-
-                    Text(pane.relativePath)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                }
-
-                Spacer(minLength: 0)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showSearch.toggle()
-                    }
-                } label: {
-                    Image(systemName: showSearch ? "xmark" : "magnifyingglass")
-                }
-                .buttonStyle(NikaidoIconButtonStyle())
-                .accessibilityLabel("Buscar")
-
-                Button {
-                    pane.viewMode = pane.viewMode == .list
-                        ? .grid
-                        : .list
-                } label: {
-                    Image(systemName: pane.viewMode == .list
-                        ? "square.grid.2x2"
-                        : "list.bullet")
-                }
-                .buttonStyle(NikaidoIconButtonStyle())
-                .accessibilityLabel("Cambiar vista")
-
-                if pane.selectionMode {
-                    Button {
-                        pane.selectAll()
-                    } label: {
-                        Image(systemName: "checkmark.circle")
-                    }
-                    .buttonStyle(NikaidoIconButtonStyle())
-                    .accessibilityLabel("Seleccionar todo")
-                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(nikaidoAccent)
+                .disabled(pane.currentURL == nil)
+                .accessibilityLabel(pane.selectionMode
+                    ? "Terminar selección" : "Seleccionar varios archivos")
             }
-
             if showSearch || !pane.search.isEmpty {
                 NikaidoSearchField(
                     text: $pane.search,
                     placeholder: "Buscar en este panel"
                 ) {
-                    Task {
-                        await pane.refresh()
-                    }
+                    Task { await pane.refresh() }
                 }
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.top, 7)
+        .padding(.bottom, 7)
     }
 
     @ViewBuilder
     private var fileContent: some View {
         if pane.viewMode == .grid {
-            fileGrid
+            fileGrid.background(ExplorerDragEdgeScroll(state: dragState))
         } else {
-            fileList
+            fileList.background(ExplorerDragEdgeScroll(state: dragState))
         }
     }
 
@@ -1990,6 +2114,13 @@ struct ExplorerPaneView: View {
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    activate(item)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(item.name)
+                .accessibilityValue(item.isDirectory ? "Carpeta" : item.formattedSize)
+                .accessibilityHint(pane.selectionMode ? "Doble toque para seleccionar" : "Doble toque para abrir")
+                .accessibilityAction(named: "Abrir o seleccionar") {
                     activate(item)
                 }
                 .contextMenu {
@@ -2111,6 +2242,12 @@ struct ExplorerPaneView: View {
                         )
                         .contentShape(Rectangle())
                         .onTapGesture {
+                            activate(item)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(item.name)
+                        .accessibilityValue(item.isDirectory ? "Carpeta" : item.formattedSize)
+                        .accessibilityAction(named: "Abrir o seleccionar") {
                             activate(item)
                         }
                         .contextMenu {
@@ -2258,8 +2395,19 @@ struct ExplorerPaneView: View {
             Button {
                 onOpenFile(item)
             } label: {
-                Label("Vista rápida", systemImage: "eye")
+                Label(item.isAppPackage || item.pathExtension == "zip"
+                      ? "Explorar contenido" : "Vista rápida", systemImage: "eye")
             }
+        }
+
+        if !item.isDirectory,
+           ["ipa", "tipa"].contains(item.url.pathExtension.lowercased()) {
+            Button {
+                onInstallIPA(item)
+            } label: {
+                Label("Instalar con BloomBox", systemImage: "square.and.arrow.up.on.square")
+            }
+            .accessibilityHint("Selecciona Instalar en BloomBox en la hoja de compartir")
         }
 
         if !item.isDirectory && !ExplorerTextEditorView.canEdit(item) {
@@ -2442,15 +2590,23 @@ struct ExplorerMediaThumbnail: View {
         .task(id: item.id) {
             image = nil
 
-            guard item.hasMediaThumbnail else { return }
+            guard item.hasMediaThumbnail || item.isAppPackage else { return }
 
             isLoading = true
             defer { isLoading = false }
 
-            let thumbnail = await ExplorerMediaThumbnailGenerator.thumbnail(
-                for: item.url,
-                size: CGSize(width: 360, height: 360)
-            )
+            let thumbnail: UIImage?
+            if item.isAppPackage {
+                let url = item.url
+                thumbnail = await Task.detached(priority: .utility) {
+                    ExplorerPackageIconStore.shared.icon(for: url)
+                }.value
+            } else {
+                thumbnail = await ExplorerMediaThumbnailGenerator.thumbnail(
+                    for: item.url,
+                    size: CGSize(width: 360, height: 360)
+                )
+            }
 
             guard !Task.isCancelled else { return }
             image = thumbnail
@@ -2505,7 +2661,7 @@ private struct ExplorerFileRow: View {
                 .transition(.scale.combined(with: .opacity))
             }
 
-            if item.hasMediaThumbnail && showMediaThumbnails {
+            if (item.hasMediaThumbnail && showMediaThumbnails) || item.isAppPackage {
                 ExplorerMediaThumbnail(item: item, tint: tint)
                     .frame(width: 44, height: 40)
                     .clipShape(RoundedRectangle(cornerRadius: 9))
@@ -2594,7 +2750,7 @@ private struct ExplorerFileGridCell: View {
                     .fill(tint.opacity(0.12))
                     .aspectRatio(1.1, contentMode: .fit)
 
-                if item.hasMediaThumbnail && showMediaThumbnails {
+                if (item.hasMediaThumbnail && showMediaThumbnails) || item.isAppPackage {
                     ExplorerMediaThumbnail(item: item, tint: tint)
                         .clipShape(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -2742,7 +2898,7 @@ struct ExplorerStorageLocationsView: View {
 
                                     Text(
                                         location.kind == .local
-                                        ? "Almacenamiento de Nikaido Explorer"
+                                        ? "Almacenamiento de Takopi Explorer"
                                         : location.isPersistentReference
                                             ? location.source.title
                                             : location.source.title + " · solo esta sesión"
@@ -2819,7 +2975,7 @@ struct ExplorerStorageLocationsView: View {
                 Section {
                     Text(
                         "Selecciona una carpeta desde Archivos para autorizarla. "
-                        + "Nikaido Explorer puede trabajar dentro de esa raíz y "
+                        + "Takopi Explorer puede trabajar dentro de esa raíz y "
                         + "sus subcarpetas mientras iOS mantenga el permiso. No "
                         + "equivale a acceso root del sistema."
                     )
@@ -3009,4 +3165,122 @@ struct ExplorerExtractSheet: View {
 private struct ExplorerPreviewTarget: Identifiable {
     let id = UUID()
     let url: URL
+}
+
+
+/// Layout-only resizing: pane identities, selections and file operations stay intact.
+private struct ExplorerResizableSplit<First: View, Second: View>: View {
+    @Binding var fraction: CGFloat
+    @ViewBuilder let first: () -> First
+    @ViewBuilder let second: () -> Second
+    @GestureState private var translation: CGSize = .zero
+    @Environment(\.nikaidoAccent) private var accent
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let handleSize: CGFloat = 16
+
+    var body: some View {
+        GeometryReader { proxy in
+            let horizontal = proxy.size.width >= 700
+            let extent = horizontal ? proxy.size.width : proxy.size.height
+            let available = max(0, extent - handleSize)
+            let delta = horizontal ? translation.width : translation.height
+            let base = clamped(fraction, available: available)
+            let position = clamped(base + delta / max(available, 1), available: available)
+
+            if horizontal {
+                HStack(spacing: 0) {
+                    first()
+                        .transaction { $0.animation = nil }
+                        .frame(width: available * position)
+                        .clipped()
+                    handle(horizontal: true, available: available, position: position)
+                    second()
+                        .transaction { $0.animation = nil }
+                        .frame(width: available * (1 - position))
+                        .clipped()
+                }
+            } else {
+                VStack(spacing: 0) {
+                    first()
+                        .transaction { $0.animation = nil }
+                        .frame(height: available * position)
+                        .clipped()
+                    handle(horizontal: false, available: available, position: position)
+                    second()
+                        .transaction { $0.animation = nil }
+                        .frame(height: available * (1 - position))
+                        .clipped()
+                }
+            }
+        }
+        .coordinateSpace(name: "explorerSplit")
+    }
+
+    private func clamped(_ value: CGFloat, available: CGFloat) -> CGFloat {
+        // Keep both panels usable, including short layouts with the keyboard open.
+        let minimum = min(0.5, max(0.2, 96 / max(available, 1)))
+        return min(1 - minimum, max(minimum, value))
+    }
+
+    private func handle(horizontal: Bool, available: CGFloat, position: CGFloat) -> some View {
+        Color.clear
+            .frame(width: horizontal ? handleSize : nil, height: horizontal ? nil : handleSize)
+            .overlay {
+                // Only the small central control captures touches; its invisible
+                // 44-point target remains comfortable without a thick separator.
+                ZStack {
+                    Color.clear
+                    Capsule()
+                        .fill(accent.opacity(0.65))
+                        .frame(width: horizontal ? 1.5 : 48, height: horizontal ? 48 : 1.5)
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 6, height: 6)
+                }
+                .frame(width: horizontal ? 44 : 64, height: horizontal ? 64 : 44)
+                .contentShape(Rectangle())
+                .gesture(resizeGesture(horizontal: horizontal, available: available))
+                .onTapGesture(count: 2, perform: resetSize)
+            }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Tamaño de los paneles")
+        .accessibilityValue("\(Int((position * 100).rounded())) por ciento para el panel \(horizontal ? "izquierdo" : "superior")")
+        .accessibilityHint("Arrastra para ajustar. Toca dos veces para repartir el espacio por igual.")
+        .accessibilityAdjustableAction { direction in
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                switch direction {
+                case .increment: fraction = clamped(fraction + 0.05, available: available)
+                case .decrement: fraction = clamped(fraction - 0.05, available: available)
+                @unknown default: break
+                }
+            }
+        }
+        .accessibilityAction(named: Text("Restablecer mitad y mitad")) { resetSize() }
+    }
+
+    private func resetSize() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+            fraction = 0.5
+        }
+    }
+
+    private func resizeGesture(horizontal: Bool, available: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .named("explorerSplit"))
+            .updating($translation) { value, state, transaction in
+                // Track the finger directly. Do not queue implicit list animations
+                // or interpolate through stale sizes on every gesture sample.
+                transaction.animation = nil
+                state = value.translation
+            }
+            .onEnded { value in
+                let delta = horizontal ? value.translation.width : value.translation.height
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    fraction = clamped(clamped(fraction, available: available) + delta / max(available, 1), available: available)
+                }
+            }
+    }
 }

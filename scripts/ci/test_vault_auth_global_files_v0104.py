@@ -14,6 +14,7 @@ models = (APP / "ExplorerModels.swift").read_text(encoding="utf-8")
 explorer = (APP / "ExplorerView.swift").read_text(encoding="utf-8")
 global_files = (APP / "ExplorerGlobalFiles.swift").read_text(encoding="utf-8")
 drag = (APP / "ExplorerDragMove.swift").read_text(encoding="utf-8")
+sec_crypto = (APP / "SecCollectionCrypto.swift").read_text(encoding="utf-8")
 sec_viewer = (APP / "StoredSecCollectionViewer.swift").read_text(encoding="utf-8")
 sec_thumb = (APP / "VaultThumbnail.swift").read_text(encoding="utf-8")
 home = (APP / "HomeView.swift").read_text(encoding="utf-8")
@@ -50,9 +51,24 @@ checks = {
     "drop onto added folders": "case location(ExplorerStorageLocation)" in drag and "destinationRoot:" in explorer,
     "home screen": "struct HomeView" in home and "mode: AppMode = .home" in content_view,
     "home tour + all folders": "struct HomeFolderTourView" in home and "struct HomeAllFoldersView" in home,
-    "home vault sparkles + logo hop": "HomeVaultSparkles" in home and "playLogoHop" in home,
+    "home fluid Vault + logo hop": "HomeTintedCardSurface(" in home and "playLogoHop" in home and "HomeVaultGlow" not in home,
     "home categories filters": "case music" in global_files and "case packages" in global_files and "case documents" in global_files,
     "home registered": "HomeView.swift" in pbx,
+    "vault unlock has two options": "unlockOptionCard" in vault and "passwordPanelVisible" in vault,
+    ".sec unlock has two options": "secOptionCard" in sec_viewer and "NikaidoSecFaceID" in sec_viewer,
+    ".sec tap skips redundant Face ID": (
+        "if entry.isSecCollectionFolder {\n                // The .sec viewer prompts" in vault
+        and "selectedSecFolder = entry\n            } else if entry.kind == .folder" in vault
+    ),
+    ".sec menu skips redundant Face ID": (
+        "if entry.isSecCollectionFolder {\n                Button {\n                    // Same direct route as tapping the collection.\n                    selectedSecFolder = entry" in vault
+    ),
+    ".sec remains encrypted until password or Face ID": (
+        "if session.isUnlocked {\n                    gallery\n                } else {\n                    unlock" in sec_viewer
+        and "await session.unlock(" in sec_viewer
+        and "unlockWithFaceID()" in sec_viewer
+    ),
+    ".sec password change (safe copy)": "makeRekeyedCopy" in sec_viewer and "StoredSecRekeyView" in sec_viewer and "encodeBase64URL" in sec_crypto,
     "face id store diagnostics": "NikaidoBiometricEnableResult" in bio and "storeFailed" in vault,
 }
 

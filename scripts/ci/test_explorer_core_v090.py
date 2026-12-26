@@ -63,7 +63,7 @@ if "@State private var mode: AppMode = .home" not in content or "case .explorer:
 for required in (
     "Dispositivos de almacenamiento",
     "Acceso directo a la raíz",
-    "Nikaido Vault",
+    "Takopi Vault",
     "Copiar al otro panel",
     "Mover al otro panel",
     "Nueva carpeta",

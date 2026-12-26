@@ -26,3 +26,26 @@ secrets.*
 
 # Generated archives
 *.zip
+
+# Additional local / sensitive artifacts for a public repository
+.DS_Store
+Thumbs.db
+xcuserdata/
+*.xcuserstate
+*.ssvb
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.pfx
+*.keystore
+*.der
+*.log
+*.bak
+*.tmp
+*.swp
+.idea/
+.vscode/

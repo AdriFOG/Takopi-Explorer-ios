@@ -61,6 +61,13 @@ Cambios hechos por inspección del código. **No se compiló con Xcode en este e
 - En el Explorador hay un botón de casa para volver al inicio. Salir de la bóveda regresa al inicio.
 - Las animaciones respetan "Reducir movimiento".
 
+## v0.12.0 — Nikaido Vault: dos opciones de entrada y contraseñas .sec
+- Al abrir la bóveda se muestran dos opciones: Face ID y Contraseña (Face ID se activa después de entrar una vez con la contraseña). Ya no se lanza Face ID solo.
+- Al abrir una colección .sec dentro de la bóveda también hay dos opciones. La primera vez se escribe su contraseña y se ofrece guardarla (Llavero, protegida por Face ID, una por colección); las siguientes veces se puede elegir Face ID. Si la contraseña guardada deja de servir, se descarta y se pide de nuevo.
+- Cambiar la contraseña de una colección .sec (menú ··· de la colección): crea una COPIA re-cifrada con la contraseña nueva (por bloques, sin cargar archivos completos en memoria); la original no se toca hasta que el usuario decide borrarla. Si se bloquea la app o falla algo, la copia incompleta se elimina.
+- Pantallas de desbloqueo con el estilo nuevo.
+- NO incluido: cambiar la contraseña de la bóveda. La clave de la bóveda se deriva directamente de la contraseña y cifra el índice y cada archivo, así que cambiarla obliga a re-cifrar TODA la bóveda. Pendiente de hacerlo con copia de seguridad previa y pruebas.
+
 ## Pendiente / a probar en un iPhone
 1. Face ID y la contraseña alternativa al abrir un archivo de la bóveda (incluido cancelar).
 2. Añadir una carpeta de "En mi iPhone" y una de iCloud; reiniciar la app y comprobar que siguen.

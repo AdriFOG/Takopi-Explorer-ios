@@ -42,7 +42,27 @@ struct PrivateVaultView: View {
     @State private var password = ""
     @State private var confirmPassword = ""
     @State private var currentFolderID: UUID?
+    @State private var selectionMode = false
+    @State private var selectedVaultIDs: Set<UUID> = []
+    @StateObject private var vaultDrag = PrivateVaultDragState()
+    @State private var pendingVaultDrag: PrivateVaultDrop?
+    @State private var showBatchMovePicker = false
+    @State private var showBatchDeleteConfirmation = false
     @State private var showImporter = false
+    @State private var showBackupImportPicker = false
+    @State private var showBackupExportPicker = false
+    @State private var showZIPBackupConfirmation = false
+    @State private var showRemoteVault = false
+    @State private var pcBridgeOperation: TakopiPCBridgeView.Operation?
+    @State private var backupExportURL: URL?
+    @State private var pendingBackupImportURL: URL?
+    @State private var showBackupRestorePrompt = false
+    @State private var backupRestorePassword = ""
+    @State private var backupBusy = false
+    @State private var backupNotice: String?
+    @State private var showPhotoPicker = false
+    @State private var offerDeletePhotos = false
+    @StateObject private var photoImport = NikaidoPhotoImportCoordinator()
     @State private var showLANReceiver = false
     @State private var showNewFolder = false
     @State private var newFolderName = ""
@@ -76,6 +96,7 @@ struct PrivateVaultView: View {
     @State private var isVerifyingFilePassword = false
     @State private var thumbnailsRevealed = false
     @State private var postOfferAction: (() -> Void)?
+    @State private var showPasswordPanel = false
 
     private var visibleChildren: [PrivateVaultEntry] {
         let children = vault.children(of: currentFolderID)
@@ -105,6 +126,103 @@ struct PrivateVaultView: View {
                 }
             }
         }
+        .confirmationDialog(
+            "Exportación cifrada de Takopi Vault",
+            isPresented: $showZIPBackupConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Enviar directo a Windows (recomendado)") {
+                pcBridgeOperation = .backup
+            }
+            Button("Crear ZIP dentro del iPhone") {
+                exportVaultBackup()
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("El ZIP de Archivos/iCloud necesita espacio temporal extra y puede requerir hasta dos copias. Para respaldar una bóveda grande en la PC sin duplicarla aquí, usa la transferencia directa.")
+        }
+        .fullScreenCover(isPresented: $showRemoteVault) {
+            TakopiRemoteVaultView()
+        }
+        .sheet(item: $pcBridgeOperation) { operation in
+            TakopiPCBridgeView(operation: operation).environmentObject(vault)
+        }
+        .sheet(isPresented: $showBackupImportPicker, onDismiss: {
+            if pendingBackupImportURL != nil { showBackupRestorePrompt = true }
+        }) {
+            TakopiVaultBackupImportPicker(
+                onPick: { url in
+                    pendingBackupImportURL = url
+                    showBackupImportPicker = false
+                },
+                onCancel: { showBackupImportPicker = false }
+            )
+        }
+        .sheet(isPresented: $showBackupExportPicker, onDismiss: {
+            TakopiVaultBackup.removeTemporaryBackup(backupExportURL)
+            backupExportURL = nil
+        }) {
+            if let backupExportURL {
+                TakopiVaultBackupExportPicker(archiveURL: backupExportURL) {
+                    showBackupExportPicker = false
+                }
+            }
+        }
+        .alert(
+            "Importar respaldo cifrado",
+            isPresented: $showBackupRestorePrompt
+        ) {
+            SecureField("Contraseña del respaldo", text: $backupRestorePassword)
+                .textContentType(.password)
+            Button(
+                vault.hasVault ? "Reemplazar bóveda actual" : "Restaurar bóveda",
+                role: vault.hasVault ? .destructive : nil
+            ) {
+                restoreVaultBackup()
+            }
+            Button("Cancelar", role: .cancel) {
+                releaseImportedBackup()
+            }
+        } message: {
+            Text(vault.hasVault
+                ? "La copia sustituirá TODA la bóveda actual. Valida primero su contraseña e integridad; después se guardará la bóveda nueva. No borres tu respaldo original."
+                : "Se verificará la contraseña e integridad antes de restaurar la bóveda y sus archivos cifrados.")
+        }
+        .alert("Respaldo de Takopi Vault", isPresented: Binding(
+            get: { backupNotice != nil },
+            set: { if !$0 { backupNotice = nil } }
+        )) {
+            Button("Entendido", role: .cancel) { backupNotice = nil }
+        } message: {
+            Text(backupNotice ?? "")
+        }
+        .sheet(isPresented: $showPhotoPicker) {
+            NikaidoPhotoPicker { picked, warning in
+                photoImport.importPicked(
+                    picked, vault: vault, parentID: currentFolderID,
+                    requestDelete: offerDeletePhotos, pickerError: warning
+                )
+            }
+        }
+        .confirmationDialog(
+            "¿Eliminar originales del carrete?",
+            isPresented: $photoImport.deleteConfirmation
+        ) {
+            Button("Eliminar originales de Fotos", role: .destructive) {
+                photoImport.deleteVerifiedOriginals()
+            }
+            Button("Conservar originales", role: .cancel) {}
+        } message: {
+            Text("La copia cifrada ya está en la bóveda. iOS pedirá confirmar el borrado de Fotos; los originales se pueden recuperar desde Eliminado recientemente.")
+        }
+        .alert("Importación del carrete", isPresented: Binding(
+            get: { photoImport.notice != nil },
+            set: { if !$0 { photoImport.notice = nil } }
+        )) {
+            Button("Entendido") { photoImport.notice = nil }
+        } message: {
+            Text(photoImport.notice ?? "")
+        }
         .sheet(isPresented: $showLANReceiver) {
             LANReceiveView(
                 vault: vault,
@@ -133,6 +251,44 @@ struct PrivateVaultView: View {
             NikaidoMoveDestinationView(entry: entry)
                 .environmentObject(vault)
         }
+        .sheet(isPresented: $showBatchMovePicker) {
+            PrivateVaultBatchDestinationPicker(movingIDs: selectedVaultIDs) { folderID in
+                moveSelectedVaultEntries(selectedVaultIDs, to: folderID)
+            }
+            .environmentObject(vault)
+        }
+        .confirmationDialog(
+            "Mover archivos cifrados",
+            isPresented: Binding(
+                get: { pendingVaultDrag != nil },
+                set: { if !$0 { pendingVaultDrag = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Mover a carpeta") {
+                if let pendingVaultDrag {
+                    moveSelectedVaultEntries(pendingVaultDrag.ids, to: pendingVaultDrag.folderID)
+                }
+                pendingVaultDrag = nil
+            }
+            Button("Cancelar", role: .cancel) { pendingVaultDrag = nil }
+        } message: {
+            Text("Se moverán dentro de Takopi Vault sin descifrar los archivos.")
+        }
+        .confirmationDialog("Eliminar seleccionados",
+            isPresented: $showBatchDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Eliminar \(selectedVaultIDs.count) elementos", role: .destructive) {
+                let items = vault.entries.filter { selectedVaultIDs.contains($0.id) }
+                for entry in items { vault.delete(entry) }
+                selectedVaultIDs.removeAll()
+                selectionMode = false
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Las carpetas seleccionadas también eliminarán su contenido.")
+        }
         .sheet(isPresented: $showExporter, onDismiss: {
             vault.releaseTemporaryPlaintext(exportURL)
             exportURL = nil
@@ -145,6 +301,10 @@ struct PrivateVaultView: View {
         }
         .onReceive(vault.$isUnlocked) { unlocked in
             if !unlocked {
+                selectedVaultIDs.removeAll()
+                selectionMode = false
+                pendingVaultDrag = nil
+                vaultDrag.cancel()
                 thumbnailsRevealed = false
                 pendingProtectedAction = nil
                 showFilePasswordPrompt = false
@@ -155,11 +315,16 @@ struct PrivateVaultView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didEnterBackgroundNotification
         )) { _ in
+            selectedVaultIDs.removeAll()
+            selectionMode = false
+            pendingVaultDrag = nil
+            vaultDrag.cancel()
             selectedEntry = nil
             selectedSecZip = nil
             selectedSecFolder = nil
             password = ""
             confirmPassword = ""
+            backupRestorePassword = ""
             newFolderName = ""
             showImporter = false
             showNewFolder = false
@@ -190,15 +355,8 @@ struct PrivateVaultView: View {
         )) { _ in
             showLANReceiver = false
         }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIApplication.didBecomeActiveNotification
-        )) { _ in
-            if !biometricAutoAttempted {
-                attemptBiometricUnlock()
-            }
-        }
         .alert(
-            "¿Cómo quieres desbloquear Nikaido Vault?",
+            "¿Cómo quieres desbloquear Takopi Vault?",
             isPresented: $showUnlockMethodChoice
         ) {
             Button("Face ID") {
@@ -209,10 +367,10 @@ struct PrivateVaultView: View {
                 choosePassword()
             }
         } message: {
-            Text("Con Face ID, Nikaido guarda tu contraseña cifrada y oculta en el Llavero de este iPhone, protegida por Face ID, y la usa por ti. Puedes cambiarlo desde el menú de la bóveda.")
+            Text("Con Face ID, Takopi guarda tu contraseña cifrada y oculta en el Llavero de este iPhone, protegida por Face ID, y la usa por ti. Puedes cambiarlo desde el menú de la bóveda.")
         }
         .alert(
-            "Nikaido Vault",
+            "Takopi Vault",
             isPresented: Binding(
                 get: { methodNotice != nil },
                 set: { if !$0 { methodNotice = nil } }
@@ -228,7 +386,7 @@ struct PrivateVaultView: View {
             "Confirma tu identidad",
             isPresented: $showFilePasswordPrompt
         ) {
-            SecureField("Contraseña de Nikaido Vault", text: $filePasswordText)
+            SecureField("Contraseña de Takopi Vault", text: $filePasswordText)
 
             Button("Abrir") {
                 submitFilePassword()
@@ -242,11 +400,11 @@ struct PrivateVaultView: View {
         } message: {
             Text(
                 filePasswordError
-                ?? "Escribe la contraseña de Nikaido Vault para abrir este archivo."
+                ?? "Escribe la contraseña de Takopi Vault para abrir este archivo."
             )
         }
         .alert(
-            "Guardado en Nikaido Explorer",
+            "Guardado en Takopi Explorer",
             isPresented: Binding(
                 get: { explorerNotice != nil },
                 set: { if !$0 { explorerNotice = nil } }
@@ -347,54 +505,87 @@ struct PrivateVaultView: View {
         }
     }
 
-    private var unlockScreen: some View {
-        VStack(spacing: 18) {
-            HStack {
-                Button {
-                    onHome()
-                } label: {
-                    Label("Inicio", systemImage: "chevron.left")
+    /// La contraseña se muestra si no hay Face ID, si se está creando la
+    /// bóveda o si el usuario eligió explícitamente la opción de contraseña.
+    private var passwordPanelVisible: Bool {
+        !vault.hasVault || unlockMethod != .faceID || showPasswordPanel
+    }
+
+    private func unlockOptionCard(
+        symbol: String,
+        title: String,
+        subtitle: String,
+        isEnabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                NikaidoFeatureMark(
+                    systemName: symbol,
+                    tint: isEnabled ? nikaidoAccent : .secondary,
+                    size: 46
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 17, weight: .semibold))
+
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal)
-
-            Spacer()
-
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 40, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 92, height: 92)
-                .background(
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .fill(nikaidoAccent)
-                )
-                .shadow(
-                    color: nikaidoAccent.opacity(0.35),
-                    radius: 14,
-                    y: 8
-                )
-
-            Text(vault.hasVault ? "Nikaido Vault" : "Crear Nikaido Vault")
-                .font(.title2.bold())
-
-            Text(
-                vault.hasVault
-                ? "Tus archivos permanecen cifrados dentro del espacio privado de la app."
-                : "Crea un espacio cifrado independiente de Archivos y de las carpetas .sec."
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemBackground))
             )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 28)
+            .opacity(isEnabled ? 1 : 0.6)
+        }
+        .buttonStyle(NikaidoPressCardStyle())
+        .disabled(!isEnabled)
+    }
 
+    private var unlockOptions: some View {
+        VStack(spacing: 10) {
+            unlockOptionCard(
+                symbol: "faceid",
+                title: "Face ID",
+                subtitle: unlockMethod == .faceID
+                    ? "Entra con tu rostro"
+                    : "Se activa después de entrar una vez con tu contraseña",
+                isEnabled: unlockMethod == .faceID && !isBiometricBusy && !vault.isBusy
+            ) {
+                attemptBiometricUnlock()
+            }
+
+            unlockOptionCard(
+                symbol: "key.fill",
+                title: "Contraseña",
+                subtitle: "Escribe la contraseña de tu bóveda",
+                isEnabled: !vault.isBusy
+            ) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showPasswordPanel.toggle()
+                }
+            }
+        }
+    }
+
+    private var passwordPanel: some View {
+        VStack(spacing: 12) {
             SecureField("Contraseña", text: $password)
                 .textContentType(.password)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .nikaidoField()
-                .padding(.horizontal, 28)
 
             if !vault.hasVault {
                 SecureField("Repite la contraseña", text: $confirmPassword)
@@ -402,76 +593,140 @@ struct PrivateVaultView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .nikaidoField()
-                    .padding(.horizontal, 28)
             }
 
-            Button(vault.hasVault ? "Desbloquear" : "Crear Nikaido Vault") {
-                Task {
-                    let typedPassword = password
-
-                    if vault.hasVault {
-                        await vault.unlock(password: typedPassword)
-
-                        if vault.isUnlocked {
-                            password = ""
-                            offerUnlockMethodIfNeeded(with: typedPassword)
-                        }
-                    } else {
-                        guard password == confirmPassword else {
-                            vault.errorMessage = "Las contraseñas no coinciden."
-                            return
-                        }
-
-                        await vault.create(password: typedPassword)
-
-                        if vault.isUnlocked {
-                            password = ""
-                            confirmPassword = ""
-                            offerUnlockMethodIfNeeded(with: typedPassword)
-                        }
-                    }
-                }
+            Button(vault.hasVault ? "Desbloquear" : "Crear Takopi Vault") {
+                submitUnlockPassword()
             }
             .buttonStyle(NikaidoPrimaryButtonStyle())
+            .padding(.horizontal, -28)
             .disabled(
                 password.isEmpty ||
                 (!vault.hasVault && confirmPassword.isEmpty) ||
                 vault.isBusy
             )
+        }
+    }
 
-            if vault.hasVault && unlockMethod == .faceID {
+    private func submitUnlockPassword() {
+        Task {
+            let typedPassword = password
+
+            if vault.hasVault {
+                await vault.unlock(password: typedPassword)
+
+                if vault.isUnlocked {
+                    password = ""
+                    showPasswordPanel = false
+                    offerUnlockMethodIfNeeded(with: typedPassword)
+                }
+            } else {
+                guard password == confirmPassword else {
+                    vault.errorMessage = "Las contraseñas no coinciden."
+                    return
+                }
+
+                await vault.create(password: typedPassword)
+
+                if vault.isUnlocked {
+                    password = ""
+                    confirmPassword = ""
+                    offerUnlockMethodIfNeeded(with: typedPassword)
+                }
+            }
+        }
+    }
+
+    private var unlockScreen: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                HStack {
+                    Button {
+                        onHome()
+                    } label: {
+                        Label("Inicio", systemImage: "chevron.left")
+                    }
+
+                    Spacer()
+                }
+
+                NikaidoVaultMark(tint: nikaidoAccent, size: 92)
+                    .shadow(
+                        color: nikaidoAccent.opacity(0.35),
+                        radius: 14,
+                        y: 8
+                    )
+                    .padding(.top, 8)
+
+                Text(vault.hasVault ? "Takopi Vault" : "Crear Takopi Vault")
+                    .font(.title2.bold())
+
+                Text(
+                    vault.hasVault
+                    ? "Elige cómo quieres entrar. Tus archivos siguen cifrados dentro de la app."
+                    : "Crea un espacio cifrado independiente de Archivos y de las carpetas .sec."
+                )
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+
+                if vault.hasVault {
+                    unlockOptions
+                }
+
                 Button {
-                    attemptBiometricUnlock()
+                    showBackupImportPicker = true
                 } label: {
-                    Label("Desbloquear con Face ID", systemImage: "faceid")
+                    Label("Restaurar copia cifrada desde Archivos",
+                          systemImage: "externaldrive.badge.plus")
+                        .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
-                .disabled(isBiometricBusy || vault.isBusy)
+                .disabled(backupBusy)
+
+                Button {
+                    pcBridgeOperation = .restore
+                } label: {
+                    Label("Restaurar Vault desde Windows", systemImage: "desktopcomputer")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .disabled(backupBusy || vault.isBusy)
+
+                Button { showRemoteVault = true } label: {
+                    Label("Remote Vault · solo lectura", systemImage: "wifi")
+                }
+                .buttonStyle(.bordered)
+                .disabled(backupBusy || vault.isBusy)
+
+                if passwordPanelVisible {
+                    passwordPanel
+                }
+
+                if vault.isBusy || isBiometricBusy {
+                    ProgressView()
+                }
+
+                if let error = vault.errorMessage {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+
+                Text("AES-256-GCM • archivos por bloques • sin nube")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 8)
             }
-
-            if vault.isBusy || isBiometricBusy {
-                ProgressView()
-            }
-
-            if let error = vault.errorMessage {
-                Text(error)
-                    .foregroundStyle(.red)
-                    .font(.footnote)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
-            }
-
-            Spacer()
-
-            Text("AES-256-GCM • archivos por bloques • sin nube")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.bottom)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
         }
         .background(
             LinearGradient(
                 colors: [
-                    nikaidoAccent.opacity(0.16),
+                    nikaidoAccent.opacity(0.22),
                     Color(uiColor: .systemBackground)
                 ],
                 startPoint: .top,
@@ -479,11 +734,6 @@ struct PrivateVaultView: View {
             )
             .ignoresSafeArea()
         )
-        .onAppear {
-            if !biometricAutoAttempted {
-                attemptBiometricUnlock()
-            }
-        }
     }
 
     private func canOfferFaceID() -> Bool {
@@ -578,7 +828,7 @@ struct PrivateVaultView: View {
 
         Task {
             let result = await NikaidoUnlockPreference.loadPassword(
-                reason: "Desbloquear Nikaido Vault"
+                reason: "Desbloquear Takopi Vault"
             )
 
             switch result {
@@ -602,6 +852,11 @@ struct PrivateVaultView: View {
         VStack(spacing: 0) {
             browserHeader
             Divider()
+
+            if selectionMode {
+                vaultSelectionToolbar
+                Divider()
+            }
 
             if visibleChildren.isEmpty {
                 VStack(spacing: 16) {
@@ -638,13 +893,14 @@ struct PrivateVaultView: View {
                     }
                     .padding(10)
                 }
+                .vaultMoveProbe(vaultDrag, key: "background|vault", folderID: currentFolderID)
             }
 
-            if vault.isBusy || isPreparingExport {
+            if vault.isBusy || isPreparingExport || photoImport.isImporting {
                 ProgressView(
                     isPreparingExport
                     ? "Preparando exportación cifrada…"
-                    : "Cifrando…"
+                    : "Cifrando o importando…"
                 )
                 .padding()
             }
@@ -657,177 +913,406 @@ struct PrivateVaultView: View {
                     .padding(.bottom, 6)
             }
         }
+        .overlay {
+            PrivateVaultDragPreview(drag: vaultDrag, pointer: vaultDrag.pointer)
+        }
+        // Keep Liquid Glass as a fixed bottom dock, never in the top header.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            browserActions
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+        }
         .searchable(
             text: $vaultSearch,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Buscar en Nikaido Vault"
+            prompt: "Buscar en Takopi Vault"
         )
     }
 
     private var browserHeader: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
+            // Keep the folder title OUTSIDE the actions so it never wraps
+            // one word into several lines on a narrow iPhone.
             HStack(spacing: 8) {
-                Button {
-                    vaultSearch = ""
-                    if currentFolderID == nil {
-                        vault.lock()
-                        onHome()
-                    } else {
-                        currentFolderID = vault.parent(of: currentFolderID)
-                    }
-                } label: {
-                    Image(
-                        systemName: currentFolderID == nil
-                        ? "house"
-                        : "chevron.left"
-                    )
-                }
-                .buttonStyle(.bordered)
-
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(vault.folderName(currentFolderID))
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .minimumScaleFactor(0.8)
 
                     Text("\(visibleChildren.count) elementos")
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 3)
+                Button(selectionMode ? "Listo" : "Seleccionar") {
+                    selectionMode.toggle()
+                    if !selectionMode { selectedVaultIDs.removeAll() }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(nikaidoAccent)
+                .accessibilityLabel(selectionMode ? "Terminar selección" : "Seleccionar archivos de la bóveda")
+            }
+            .vaultMoveProbe(
+                vaultDrag,
+                key: "parent|vault",
+                folderID: currentFolderID == nil ? nil : vault.parent(of: currentFolderID)
+            )
 
-                Spacer()
+
+            if vault.pendingTransferCount > 0 {
+                Text("\(vault.pendingTransferCount) transferencia(s) de Nikaido Link pueden reanudarse.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var vaultSelectionToolbar: some View {
+        HStack(spacing: 7) {
+            TakopiSelectionCount(count: selectedVaultIDs.count)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                let allIDs = Set(visibleChildren.map(\.id))
+                if !allIDs.isEmpty && allIDs.isSubset(of: selectedVaultIDs) {
+                    selectedVaultIDs.subtract(allIDs)
+                } else {
+                    selectedVaultIDs.formUnion(allIDs)
+                }
+                NikaidoTheme.haptic(.light)
+            } label: {
+                TakopiSelectionActionIcon(
+                    systemName: !visibleChildren.isEmpty &&
+                        visibleChildren.allSatisfy { selectedVaultIDs.contains($0.id) }
+                        ? "checkmark.circle.fill" : "checkmark.circle"
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                !visibleChildren.isEmpty &&
+                    visibleChildren.allSatisfy { selectedVaultIDs.contains($0.id) }
+                    ? "Deseleccionar todos" : "Seleccionar todos"
+            )
+
+            Button {
+                showBatchMovePicker = true
+            } label: {
+                TakopiSelectionActionIcon(systemName: "folder.fill", prominent: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Mover seleccionados")
+            .disabled(selectedVaultIDs.isEmpty)
+
+            Menu {
+                if selectedVaultIDs.count == 1,
+                   let only = vault.entries.first(where: { selectedVaultIDs.contains($0.id) }) {
+                    Button {
+                        renameText = only.name
+                        entryToRename = only
+                    } label: {
+                        Label("Renombrar", systemImage: "pencil")
+                    }
+                }
 
                 Button {
-                    showNewFolder = true
+                    showBatchMovePicker = true
                 } label: {
-                    Image(systemName: "folder.badge.plus")
+                    Label("Mover a carpeta", systemImage: "folder.badge.plus")
                 }
-                .buttonStyle(.bordered)
 
+                Button(role: .destructive) {
+                    showBatchDeleteConfirmation = true
+                } label: {
+                    Label("Eliminar", systemImage: "trash")
+                }
+            } label: {
+                TakopiSelectionActionIcon(systemName: "ellipsis")
+            }
+            .accessibilityLabel("Más acciones para seleccionados")
+            .disabled(selectedVaultIDs.isEmpty)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    private func moveSelectedVaultEntries(_ ids: Set<UUID>, to folderID: UUID?) {
+        do {
+            try vault.moveEntries(ids, to: folderID)
+            selectedVaultIDs.subtract(ids)
+            if selectedVaultIDs.isEmpty { selectionMode = false }
+            NikaidoTheme.haptic(.light)
+        } catch {
+            explorerNotice = error.localizedDescription
+        }
+    }
+
+    private func vaultDragCallbacks(for entry: PrivateVaultEntry) -> ExplorerDragCallbacks {
+        ExplorerDragCallbacks(
+            began: { point in
+                let ids: Set<UUID> = selectedVaultIDs.contains(entry.id)
+                    ? selectedVaultIDs : [entry.id]
+                vaultDrag.begin(ids: ids, originFolderID: currentFolderID, at: point)
+                NikaidoTheme.haptic(.medium)
+            },
+            moved: { point in vaultDrag.move(to: point) },
+            ended: { point, completed in
+                if completed {
+                    pendingVaultDrag = vaultDrag.finish(at: point)
+                } else {
+                    vaultDrag.cancel()
+                }
+            }
+        )
+    }
+
+    // Floating Liquid Glass actions stay reachable at the bottom of the vault.
+    /// The backup contains only ciphertext; the user chooses local or iCloud.
+    private func exportVaultBackup() {
+        guard !backupBusy else { return }
+        backupBusy = true
+        Task {
+            defer { backupBusy = false }
+            do {
+                backupExportURL = try await vault.exportEncryptedBackup()
+                showBackupExportPicker = true
+            } catch {
+                backupNotice = error.localizedDescription
+            }
+        }
+    }
+
+    private func releaseImportedBackup() {
+        if let url = pendingBackupImportURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        pendingBackupImportURL = nil
+        backupRestorePassword = ""
+    }
+
+    private func restoreVaultBackup() {
+        guard let url = pendingBackupImportURL, !backupBusy else { return }
+        let secret = backupRestorePassword
+        backupRestorePassword = ""
+        backupBusy = true
+        Task {
+            defer {
+                backupBusy = false
+                releaseImportedBackup()
+            }
+            do {
+                try await vault.importEncryptedBackup(from: url, password: secret)
+                unlockMethod = .password
+                currentFolderID = nil
+                backupNotice = "Se restauró la bóveda cifrada. Desbloquéala con la contraseña del respaldo. Face ID debe configurarse otra vez en este dispositivo."
+            } catch {
+                backupNotice = "No se importó la copia: " + error.localizedDescription
+            }
+        }
+    }
+
+    private var browserActions: some View {
+        HStack(spacing: 2) {
+            Button {
+                vaultSearch = ""
+                if currentFolderID == nil {
+                    vault.lock()
+                    onHome()
+                } else {
+                    currentFolderID = vault.parent(of: currentFolderID)
+                    selectedVaultIDs.removeAll()
+                }
+            } label: {
+                Image(systemName: currentFolderID == nil ? "house" : "chevron.left")
+            }
+            .buttonStyle(NikaidoGlassActionStyle())
+            .accessibilityLabel(currentFolderID == nil ? "Cerrar bóveda" : "Volver a la carpeta anterior")
+
+            Button {
+                showNewFolder = true
+            } label: {
+                Image(systemName: "folder.badge.plus")
+            }
+            .buttonStyle(NikaidoGlassActionStyle())
+            .accessibilityLabel("Crear carpeta cifrada")
+
+            Button {
+                showLANReceiver = true
+            } label: {
+                Image(systemName: "wifi")
+            }
+            .buttonStyle(NikaidoGlassActionStyle())
+            .accessibilityLabel("Recibir desde PC")
+
+            Menu {
                 Button {
-                    showLANReceiver = true
+                    offerDeletePhotos = false
+                    showPhotoPicker = true
                 } label: {
-                    Image(systemName: "wifi")
+                    Label("Importar fotos y videos", systemImage: "photo.on.rectangle")
                 }
-                .buttonStyle(.borderedProminent)
-                .accessibilityLabel("Recibir desde PC")
-
+                Button {
+                    offerDeletePhotos = true
+                    showPhotoPicker = true
+                } label: {
+                    Label("Importar y ofrecer borrar originales", systemImage: "photo.badge.plus")
+                }
                 Button {
                     showImporter = true
                 } label: {
-                    Image(systemName: "square.and.arrow.down")
+                    Label("Importar desde Archivos", systemImage: "folder")
                 }
-                .buttonStyle(.borderedProminent)
+            } label: {
+                Image(systemName: "square.and.arrow.down")
+            }
+            .disabled(photoImport.isImporting)
+            .buttonStyle(NikaidoGlassActionStyle())
+            .accessibilityLabel("Importar a la bóveda")
+            .accessibilityHint("Elige entre archivos, fotos y videos del carrete")
 
-                Menu {
+            Menu {
+                Section("Respaldo cifrado") {
+                    Button { showRemoteVault = true } label: {
+                        Label("Remote Vault · solo lectura", systemImage: "wifi")
+                    }
+                    .disabled(backupBusy || vault.isBusy)
                     Button {
-                        vault.refreshOperationalStatus()
-                        showDiagnostics = true
+                        pcBridgeOperation = .backup
                     } label: {
-                        Label(
-                            "Diagnóstico de Nikaido Vault",
-                            systemImage: "stethoscope"
-                        )
+                        Label("Respaldo directo a Windows (sin ZIP)", systemImage: "desktopcomputer")
                     }
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { requireFileAuth },
-                            set: { newValue in
-                                if newValue {
-                                    requireFileAuth = true
-                                } else {
-                                    protectedOpen("Desactivar la protección de archivos") {
-                                        requireFileAuth = false
-                                    }
-                                }
-                            }
-                        )
-                    ) {
-                        Label(
-                            "Pedir identidad al abrir archivos",
-                            systemImage: "lock.shield"
-                        )
-                    }
-
-                    if requireFileAuth {
-                        Button {
-                            toggleThumbnailReveal()
-                        } label: {
-                            Label(
-                                thumbnailsRevealed
-                                ? "Ocultar miniaturas"
-                                : "Mostrar miniaturas",
-                                systemImage: thumbnailsRevealed
-                                ? "eye.slash"
-                                : "eye"
-                            )
-                        }
-                    }
-
+                    .disabled(backupBusy || vault.isBusy)
                     Button {
-                        NikaidoUnlockPreference.disableBiometric()
-                        NikaidoUnlockPreference.faceIDOfferDeclined = false
-                        unlockMethod = nil
-                        methodNotice = "La próxima vez que desbloquees con tu contraseña te voy a preguntar otra vez: Face ID o contraseña."
+                        pcBridgeOperation = .restore
                     } label: {
-                        Label(
-                            "Cambiar método de desbloqueo",
-                            systemImage: "faceid"
-                        )
+                        Label("Restaurar desde Windows", systemImage: "externaldrive.badge.plus")
                     }
-
-                    if vault.pendingTransferCount > 0 {
-                        Button(role: .destructive) {
-                            showDiscardPendingConfirmation = true
-                        } label: {
-                            Label(
-                                "Eliminar transferencias pendientes",
-                                systemImage: "clock.badge.xmark"
-                            )
-                        }
+                    .disabled(backupBusy || vault.isBusy)
+                    Button {
+                        showZIPBackupConfirmation = true
+                    } label: {
+                        Label("Exportar ZIP a Archivos (requiere espacio)", systemImage: "externaldrive.badge.plus")
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                    .disabled(backupBusy || vault.isBusy)
+                    Button {
+                        showBackupImportPicker = true
+                    } label: {
+                        Label("Importar copia completa cifrada", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(backupBusy || vault.isBusy)
                 }
-                .buttonStyle(.bordered)
 
                 Button {
-                    vault.lock()
-                    currentFolderID = nil
+                    vault.refreshOperationalStatus()
+                    showDiagnostics = true
                 } label: {
-                    Image(systemName: "lock.fill")
+                    Label(
+                        "Diagnóstico de Takopi Vault",
+                        systemImage: "stethoscope"
+                    )
                 }
-                .buttonStyle(.bordered)
-            }
 
-            Text("Los nombres y contenidos se guardan cifrados; en disco solo quedan blobs con UUID.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Toggle(
+                    isOn: Binding(
+                        get: { requireFileAuth },
+                        set: { newValue in
+                            if newValue {
+                                requireFileAuth = true
+                            } else {
+                                protectedOpen("Desactivar la protección de archivos") {
+                                    requireFileAuth = false
+                                }
+                            }
+                        }
+                    )
+                ) {
+                    Label(
+                        "Pedir identidad al abrir archivos",
+                        systemImage: "lock.shield"
+                    )
+                }
 
-            if vault.pendingTransferCount > 0 {
-                Text(
-                    "\(vault.pendingTransferCount) transferencia(s) de "
-                    + "Nikaido Link pueden reanudarse."
-                )
-                .font(.caption2)
-                .foregroundStyle(.orange)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if requireFileAuth {
+                    Button {
+                        toggleThumbnailReveal()
+                    } label: {
+                        Label(
+                            thumbnailsRevealed
+                            ? "Ocultar miniaturas"
+                            : "Mostrar miniaturas",
+                            systemImage: thumbnailsRevealed
+                            ? "eye.slash"
+                            : "eye"
+                        )
+                    }
+                }
+
+                Button {
+                    NikaidoUnlockPreference.disableBiometric()
+                    NikaidoUnlockPreference.faceIDOfferDeclined = false
+                    unlockMethod = nil
+                    methodNotice = "La próxima vez que desbloquees con tu contraseña te voy a preguntar otra vez: Face ID o contraseña."
+                } label: {
+                    Label(
+                        "Cambiar método de desbloqueo",
+                        systemImage: "faceid"
+                    )
+                }
+
+                if vault.pendingTransferCount > 0 {
+                    Button(role: .destructive) {
+                        showDiscardPendingConfirmation = true
+                    } label: {
+                        Label(
+                            "Eliminar transferencias pendientes",
+                            systemImage: "clock.badge.xmark"
+                        )
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
+            .buttonStyle(NikaidoGlassActionStyle())
+            .accessibilityLabel("Opciones de la bóveda")
+
+            Button {
+                vault.lock()
+                currentFolderID = nil
+            } label: {
+                Image(systemName: "lock.fill")
+            }
+            .buttonStyle(NikaidoGlassActionStyle())
+            .accessibilityLabel("Bloquear bóveda")
         }
-        .padding(10)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .modifier(NikaidoGlassCapsule())
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
     private func entryCard(_ entry: PrivateVaultEntry) -> some View {
         Button {
-            if entry.isSecCollectionFolder {
-                protectedOpen("Abrir galería protegida") {
-                    selectedSecFolder = entry
+            if selectionMode {
+                if selectedVaultIDs.contains(entry.id) {
+                    selectedVaultIDs.remove(entry.id)
+                } else {
+                    selectedVaultIDs.insert(entry.id)
                 }
+            } else if entry.isSecCollectionFolder {
+                // The .sec viewer prompts for its own password or Face ID.
+                selectedSecFolder = entry
             } else if entry.kind == .folder {
                 vaultSearch = ""
                 currentFolderID = entry.id
+                selectedVaultIDs.removeAll()
             } else if entry.isImage || entry.isVideo {
                 protectedOpen("Abrir \(entry.name)") {
                     selectedEntry = entry
@@ -847,16 +1332,14 @@ struct PrivateVaultView: View {
                     )
                 } else {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(.quaternary)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(nikaidoAccent.opacity(0.07))
 
-                        Image(systemName: icon(for: entry))
-                            .font(.system(size: 38))
-                            .foregroundStyle(
-                                entry.kind == .folder
-                                ? .yellow
-                                : .secondary
-                            )
+                        NikaidoFeatureMark(
+                            systemName: icon(for: entry),
+                            tint: entry.kind == .folder ? .orange : nikaidoAccent,
+                            size: 64
+                        )
                     }
                     .aspectRatio(1.25, contentMode: .fit)
                 }
@@ -880,12 +1363,36 @@ struct PrivateVaultView: View {
             .padding(6)
         }
         .buttonStyle(.plain)
+        .overlay(alignment: .topLeading) {
+            if selectionMode {
+                Image(systemName: selectedVaultIDs.contains(entry.id)
+                      ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(selectedVaultIDs.contains(entry.id)
+                                     ? nikaidoAccent : Color.secondary)
+                    .background(Circle().fill(.regularMaterial))
+                    .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            // El asa permanece visible aun con varios elementos seleccionados.
+            ExplorerDragHandle(callbacks: vaultDragCallbacks(for: entry))
+                .background(.thinMaterial, in: Capsule())
+                .padding(4)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(nikaidoAccent, lineWidth:
+                    vaultDrag.highlightedKey == "folder|\(entry.id.uuidString)" ? 2 : 0)
+                .allowsHitTesting(false)
+        )
+        .vaultMoveFolderProbe(vaultDrag, entry: entry)
         .contextMenu {
             if entry.isSecCollectionFolder {
                 Button {
-                    protectedOpen("Abrir galería protegida") {
-                        selectedSecFolder = entry
-                    }
+                    // Same direct route as tapping the collection.
+                    selectedSecFolder = entry
                 } label: {
                     Label(
                         "Abrir galería .sec",
@@ -928,7 +1435,7 @@ struct PrivateVaultView: View {
                     }
                 } label: {
                     Label(
-                        "Guardar en Nikaido Explorer",
+                        "Guardar en Takopi Explorer",
                         systemImage: "square.and.arrow.down.on.square"
                     )
                 }
@@ -1088,12 +1595,12 @@ struct PrivateVaultView: View {
             return
         }
 
-        protectedOpen("Mostrar miniaturas de Nikaido Vault") {
+        protectedOpen("Mostrar miniaturas de Takopi Vault") {
             thumbnailsRevealed = true
         }
     }
 
-    /// Descifra una copia y la guarda en la carpeta local de Nikaido Explorer.
+    /// Descifra una copia y la guarda en la carpeta local de Takopi Explorer.
     @MainActor
     private func saveToExplorer(_ entry: PrivateVaultEntry) async {
         guard !isPreparingExport else { return }
@@ -1341,7 +1848,7 @@ struct NikaidoMoveDestinationView: View {
                         dismiss()
                     } label: {
                         Label(
-                            "Raíz de Nikaido Vault",
+                            "Raíz de Takopi Vault",
                             systemImage: "externaldrive.fill"
                         )
                     }
@@ -1471,7 +1978,7 @@ struct NikaidoVaultDiagnosticsView: View {
                     .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Nikaido Vault")
+            .navigationTitle("Takopi Vault")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cerrar") {
@@ -1615,7 +2122,7 @@ struct PrivateVaultMediaViewer: View {
                 if let image {
                     ZoomableImage(image: image)
                 } else if let playback {
-                    VideoPlayer(player: playback.player)
+                    NikaidoSecureVideoView(player: playback.player, videoID: entry.id)
                         .ignoresSafeArea()
                 } else if let errorText {
                     VStack(spacing: 12) {
@@ -1653,6 +2160,9 @@ struct PrivateVaultMediaViewer: View {
 
             Button {
                 viewerIsActive = false
+                if let playback {
+                    NikaidoVideoResumeStore.capture(playback.player, id: entry.id)
+                }
                 vault.stopVideoPlayback(playback)
                 playback = nil
                 dismiss()

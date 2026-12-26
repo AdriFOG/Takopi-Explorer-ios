@@ -193,6 +193,33 @@ struct PrivateVaultSelfTest {
 
             rangeReader.invalidate()
 
+            let ciphertext = try Data(contentsOf: encrypted)
+            var calls = 0
+            let remoteSource: PrivateVaultCrypto.RandomAccessReader.RangeSource = { offset, count in
+                calls += 1
+                let start = Int(offset)
+                return ciphertext.subdata(in: start..<(start + count))
+            }
+            let remoteReader = try PrivateVaultCrypto.RandomAccessReader(
+                remote: remoteSource, encryptedSize: Int64(ciphertext.count), key: key,
+                expectedPlaintextSize: Int64(large.count), frameSHA256: manifest.frameSHA256)
+            try require(calls == 1, "Remote Vault solo debe leer la cabecera al abrir")
+            for (offset, length) in testRanges.reversed() {
+                let start = Int(offset)
+                try require(try remoteReader.read(offset: offset, length: length)
+                    == large.subdata(in: start..<(start + length)), "Seek remoto incorrecto")
+            }
+            remoteReader.invalidate()
+            try require(try PrivateVaultCrypto.RandomAccessReader.legacyPreview(
+                remote: remoteSource, encryptedSize: Int64(ciphertext.count), key: key,
+                size: Int64(large.count), digest: largeHash) == large, "Lectura legacy incorrecta")
+            do {
+                _ = try PrivateVaultCrypto.RandomAccessReader.legacyPreview(
+                    remote: remoteSource, encryptedSize: Int64(ciphertext.count), key: key,
+                    size: Int64(large.count), digest: Data(repeating: 0, count: 32))
+                throw PrivateSelfTestError.failed("Vista previa sin hash legacy válido")
+            } catch PrivateVaultCryptoError.integrityMismatch {}
+
             // StreamEncryptor must produce the same readable chunked format
             // even when writes arrive at awkward boundaries.
             let streamEncrypted = root.appendingPathComponent("stream.ssvb")

@@ -10,6 +10,7 @@ struct ExplorerLaunchRequest: Identifiable, Equatable {
         case folder(UUID, URL)
         case global(ExplorerGlobalFilter)
         case settings
+        case smb
     }
 
     let id = UUID()
@@ -109,7 +110,7 @@ enum HomeTourSource: String, Identifiable {
     var intro: String {
         switch self {
         case .iCloud:
-            return "NikaView solo puede abrir las carpetas que tú elijas. Te guiamos en tres pasos."
+            return "Takopi Explorer solo puede abrir las carpetas que tú elijas. Te guiamos en tres pasos."
         case .iPhone:
             return "Solo se pueden añadir carpetas que tú elijas en Archivos. Las del sistema y las de otras apps no están permitidas."
         }
@@ -144,7 +145,7 @@ enum HomeTourSource: String, Identifiable {
         case .iCloud:
             return [Color(red: 0.30, green: 0.61, blue: 1.0), Color(red: 0.16, green: 0.37, blue: 0.82)]
         case .iPhone:
-            return [Color(red: 0.48, green: 0.48, blue: 0.53), Color(red: 0.26, green: 0.26, blue: 0.31)]
+            return [Color(red: 0.62, green: 0.52, blue: 0.93), Color(red: 0.38, green: 0.47, blue: 0.76)]
         }
     }
 
@@ -180,10 +181,21 @@ struct HomeView: View {
 
     @Environment(\.nikaidoAccent) private var nikaidoAccent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var homeIntroTask: Task<Void, Never>?
 
     @State private var logoOffset: CGFloat = 0
+    @State private var showSettingsHint = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showHomeContent = false
+
+    private var motionEnabled: Bool {
+        !reduceMotion && scenePhase == .active && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
     @State private var tourSource: HomeTourSource?
     @State private var showAllFolders = false
+    @StateObject private var savedFavorites = ExplorerFavoritesStore()
+    @State private var recentFolders: [NikaidoRecentFolder] = []
 
     var body: some View {
         ZStack {
@@ -193,8 +205,13 @@ struct HomeView: View {
                 VStack(spacing: 14) {
                     header
                     storageSection
+                        .nikaidoHomeEntrance(showHomeContent, enabled: motionEnabled, delay: 0.00)
                     vaultBar
+                        .nikaidoHomeEntrance(showHomeContent, enabled: motionEnabled, delay: 0.07)
+                    quickAccessSection
+                        .nikaidoHomeEntrance(showHomeContent, enabled: motionEnabled, delay: 0.13)
                     categoriesSection
+                        .nikaidoHomeEntrance(showHomeContent, enabled: motionEnabled, delay: 0.18)
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
@@ -211,25 +228,142 @@ struct HomeView: View {
                 onOpenExplorer(kind)
             }
         }
-        .task {
-            await playLogoHop()
+        .onAppear {
+            recentFolders = NikaidoRecents.all
+            showHomeContent = false
+            DispatchQueue.main.async { showHomeContent = true }
+
+            // Repeat the little greeting whenever Home appears, not just on
+            // the first launch. Never persistently suppress the speech bubble.
+            homeIntroTask?.cancel()
+            logoOffset = 0
+            showSettingsHint = true
+            homeIntroTask = Task {
+                await playLogoHop()
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+                    showSettingsHint = false
+                }
+            }
+        }
+        .onDisappear {
+            homeIntroTask?.cancel()
+            homeIntroTask = nil
+            logoOffset = 0
+            showSettingsHint = false
+            showHomeContent = false
+        }
+    }
+
+    private var quickAccessSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("ACCESO RÁPIDO")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    onOpenExplorer(.smb)
+                } label: {
+                    Label("SMB", systemImage: "network")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .accessibilityLabel("Conectar a servidor SMB")
+            }
+            let favorites = savedFavorites.favorites.compactMap { favorite in
+                savedFavorites.resolve(favorite, locations: locations.locations)
+            }
+            ForEach(Array(favorites.prefix(4).enumerated()), id: \.offset) { _, pair in
+                Button {
+                    onOpenExplorer(.folder(pair.0.id, pair.1))
+                } label: {
+                    HomeQuickAccessRow(
+                        title: pair.1.lastPathComponent,
+                        symbol: "star.fill",
+                        tint: nikaidoAccent
+                    )
+                }
+                .buttonStyle(NikaidoPressCardStyle())
+                .accessibilityLabel("Abrir favorito \(pair.1.lastPathComponent)")
+            }
+            ForEach(recentFolders.prefix(4)) { item in
+                if let location = locations.locations.first(where: { $0.id == item.locationID }) {
+                    let url = URL(fileURLWithPath: item.path)
+                    if url.path == location.rootURL.standardizedFileURL.path ||
+                       url.path.hasPrefix(location.rootURL.standardizedFileURL.path + "/") {
+                        Button {
+                            onOpenExplorer(.folder(location.id, url))
+                        } label: {
+                            HomeQuickAccessRow(
+                                title: item.label,
+                                symbol: "clock.arrow.circlepath",
+                                tint: .cyan
+                            )
+                        }
+                        .buttonStyle(NikaidoPressCardStyle())
+                        .accessibilityLabel("Abrir carpeta reciente \(item.label)")
+                    }
+                }
+            }
         }
     }
 
     // MARK: Fondo
 
     private var background: some View {
-        ZStack(alignment: .top) {
-            Color(uiColor: .systemBackground)
+        GeometryReader { proxy in
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !motionEnabled)) { timeline in
+                let time = motionEnabled ? timeline.date.timeIntervalSinceReferenceDate : 0
+                ZStack {
+                Color(uiColor: .systemBackground)
 
-            LinearGradient(
-                colors: [nikaidoAccent.opacity(0.45), nikaidoAccent.opacity(0)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 380)
+                // Seis orbes suaves; se suspenden con Reducir movimiento y Bajo consumo.
+                if !reduceTransparency {
+                    ambientOrb(.mint.opacity(0.21), diameter: 340, blur: 65,
+                        from: [-0.42, -0.2], to: [0.04, 0.18], seconds: 13, bounds: proxy.size, time: time)
+                    ambientOrb(.blue.opacity(0.16), diameter: 380, blur: 76,
+                        from: [0.42, 0.36], to: [0.1, -0.23], seconds: 17, bounds: proxy.size, time: time)
+                    ambientOrb(nikaidoAccent.opacity(0.18), diameter: 290, blur: 65,
+                        from: [0.26, -0.3], to: [-0.35, 0.05], seconds: 11, bounds: proxy.size, time: time)
+                    ambientOrb(.cyan.opacity(0.11), diameter: 220, blur: 47,
+                        from: [-0.34, 0.48], to: [0.28, 0.14], seconds: 15, bounds: proxy.size, time: time)
+                    ambientOrb(.purple.opacity(0.13), diameter: 200, blur: 46,
+                        from: [0.3, 0.55], to: [-0.24, -0.31], seconds: 19, bounds: proxy.size, time: time)
+                    ambientOrb(.indigo.opacity(0.10), diameter: 260, blur: 58,
+                        from: [0.12, -0.45], to: [-0.3, 0.37], seconds: 14, bounds: proxy.size, time: time)
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+            }
         }
         .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func ambientOrb(
+        _ tint: Color,
+        diameter: CGFloat,
+        blur: CGFloat,
+        from: [CGFloat],
+        to: [CGFloat],
+        seconds: Double,
+        bounds: CGSize,
+        time: TimeInterval
+    ) -> some View {
+        let progress = CGFloat((sin(time * .pi / seconds + seconds) + 1) / 2)
+        return Circle()
+            .fill(tint)
+            .frame(width: diameter, height: diameter)
+            .blur(radius: blur)
+            .offset(
+                x: (from[0] + (to[0] - from[0]) * progress) * bounds.width,
+                y: (from[1] + (to[1] - from[1]) * progress) * bounds.height
+            )
+
     }
 
     // MARK: Encabezado
@@ -237,56 +371,72 @@ struct HomeView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    showSettingsHint = false
+                }
                 onOpenExplorer(.settings)
             } label: {
-                NikaidoNMark()
-                    .stroke(
-                        Color.white,
-                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round)
-                    )
-                    .frame(width: 26, height: 26)
+                TakopiOctopusMark()
                     .frame(width: 48, height: 48)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(nikaidoAccent)
-                    )
-                    .shadow(color: .black.opacity(0.30), radius: 8, y: 5)
             }
             .buttonStyle(.plain)
             .offset(y: logoOffset)
             .accessibilityLabel("Abrir ajustes")
-
-            HStack(spacing: 0) {
-                Text("Nika")
-                    .tracking(-0.8)
-
-                Text("View")
-                    .tracking(-0.8)
-                    .opacity(0.72)
+            .accessibilityHint("Toca el pulpo para abrir ajustes")
+            .overlay(alignment: .topLeading) {
+                if showSettingsHint {
+                    Text("¡Hazme click!")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(nikaidoAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07)))
+                        .fixedSize()
+                        .offset(x: 29, y: -21)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
-            .font(.system(size: 32, weight: .bold))
+            .zIndex(1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Takopi Explorer")
+                    .font(.system(size: 25, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text("EXPLORADOR DE ARCHIVOS")
+                    .font(.system(size: 9, weight: .medium))
+                    .tracking(1.2)
+                    .foregroundStyle(.secondary)
+            }
 
             Spacer()
         }
-        .frame(height: 52)
+        .frame(height: 60)
+        .padding(.top, 8)
     }
 
-    /// Un par de saltos al abrir la app para llamar la atención hacia la N.
+    /// Animación visible que se repite al volver a Inicio.
     private func playLogoHop() async {
         guard !reduceMotion else { return }
 
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !Task.isCancelled else { return }
 
-        for height in [CGFloat(-14), CGFloat(-7)] {
-            withAnimation(.easeOut(duration: 0.18)) {
+        for height in [CGFloat(-17), CGFloat(-9), CGFloat(-15)] {
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
                 logoOffset = height
             }
             try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
 
-            withAnimation(.easeIn(duration: 0.16)) {
+            withAnimation(.easeIn(duration: 0.15)) {
                 logoOffset = 0
             }
-            try? await Task.sleep(nanoseconds: 240_000_000)
+            try? await Task.sleep(nanoseconds: 190_000_000)
         }
     }
 
@@ -350,17 +500,17 @@ struct HomeView: View {
             onOpenExplorer(.files)
         } label: {
             HStack(spacing: 14) {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Circle().fill(nikaidoAccent))
+                NikaidoFeatureMark(
+                    systemName: "folder.fill",
+                    tint: nikaidoAccent,
+                    size: 48
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("NikaView Files")
-                        .font(.system(size: 18, weight: .bold))
+                    Text("Takopi Files")
+                        .font(.headline)
 
-                    Text("Las carpetas de NikaView")
+                    Text("Tus carpetas y archivos")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -373,27 +523,14 @@ struct HomeView: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 82)
-            .background(
-                ZStack {
-                    Color(uiColor: .secondarySystemBackground)
-                }
-            )
-            .overlay(alignment: .topTrailing) {
-                Circle()
-                    .fill(nikaidoAccent.opacity(0.22))
-                    .frame(width: 92, height: 92)
-                    .offset(x: -40, y: -34)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(nikaidoAccent.opacity(0.22))
-                    .frame(width: 64, height: 64)
-                    .offset(x: -6, y: 28)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(HomeTintedCardSurface(
+                tint: nikaidoAccent,
+                radius: 20,
+                strength: 1.0
+            ))
             .foregroundStyle(.primary)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NikaidoPressCardStyle())
     }
 
     // MARK: Vault
@@ -402,53 +539,62 @@ struct HomeView: View {
         Button {
             onOpenVault()
         } label: {
-            HStack(spacing: 14) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 22, weight: .semibold))
-                    .frame(width: 46, height: 46)
-                    .background(Circle().fill(Color.white.opacity(0.20)))
+            HStack(spacing: 12) {
+                NikaidoVaultMark(
+                    tint: nikaidoAccent,
+                    size: 42,
+                    onDarkBackground: false
+                )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Nikaido Vault")
-                        .font(.system(size: 18, weight: .bold))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Takopi Vault")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
 
-                    Text("Cifrado · Face ID")
+                    Text("Cifrado · privado")
                         .font(.footnote)
-                        .foregroundStyle(Color.white.opacity(0.92))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .frame(height: 74)
+            .padding(.horizontal, 14)
+            .frame(height: 72)
+            // Match other cards: muted two-tone surface in light and dark mode.
+            // No neon block, protruding bubbles, pulsing glow or heavy shadow.
             .background(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [nikaidoAccent, nikaidoAccent.nikaidoDarkened(0.7)],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
+                HomeTintedCardSurface(
+                    tint: nikaidoAccent,
+                    radius: 20,
+                    strength: 0.58
+                )
             )
-            .shadow(color: .black.opacity(0.30), radius: 12, y: 8)
-            .overlay(alignment: .trailing) {
-                if !reduceMotion {
-                    HomeVaultSparkles()
-                        .frame(width: 70, height: 74)
-                        .offset(x: 28)
-                        .allowsHitTesting(false)
-                }
-            }
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NikaidoPressCardStyle())
+        .accessibilityLabel("Abrir Takopi Vault, bóveda cifrada privada")
     }
 
     // MARK: Por tipo
+
+    private func categoryTint(_ filter: ExplorerGlobalFilter) -> Color {
+        switch filter {
+        case .music: return .purple
+        case .images: return .mint
+        case .videos: return .orange
+        case .text: return .teal
+        case .packages: return .indigo
+        case .documents: return .blue
+        default: return nikaidoAccent
+        }
+    }
 
     private var categoriesSection: some View {
         VStack(spacing: 8) {
@@ -480,28 +626,27 @@ struct HomeView: View {
                         onOpenExplorer(.global(category.filter))
                     } label: {
                         VStack(spacing: 9) {
-                            Image(systemName: category.symbol)
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(nikaidoAccent)
-                                .frame(width: 48, height: 48)
-                                .background(
-                                    Circle().fill(nikaidoAccent.opacity(0.22))
-                                )
+                            NikaidoFeatureMark(
+                                systemName: category.symbol,
+                                tint: categoryTint(category.filter),
+                                size: 48
+                            )
 
                             Text(category.title)
-                                .font(.system(size: 14, weight: .semibold))
-                                .lineLimit(1)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(2)
                                 .minimumScaleFactor(0.8)
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 100)
-                        .background(
-                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                .fill(Color(uiColor: .secondarySystemBackground))
-                        )
+                        .background(HomeTintedCardSurface(
+                            tint: categoryTint(category.filter),
+                            radius: 22,
+                            strength: 0.82
+                        ))
                         .foregroundStyle(.primary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NikaidoPressCardStyle())
                 }
             }
         }
@@ -519,108 +664,123 @@ private struct HomeStorageCard: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack(alignment: .topLeading) {
-                LinearGradient(
-                    colors: colors,
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-
-                Circle()
-                    .fill(Color.white.opacity(0.10))
-                    .frame(width: 120, height: 120)
-                    .offset(x: 80, y: -50)
-
-                Circle()
-                    .fill(Color.white.opacity(0.10))
-                    .frame(width: 36, height: 36)
-                    .offset(x: 104, y: 54)
-
+            VStack(alignment: .leading, spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 84, weight: .ultraLight))
-                    .foregroundStyle(Color.white.opacity(0.22))
-                    .offset(x: 84, y: 62)
+                    .font(.system(size: 23, weight: .medium))
+                    .foregroundStyle(colors.first ?? .blue)
+                    .frame(width: 44, height: 44)
+                    .background((colors.first ?? .blue).opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 13))
 
-                VStack(alignment: .leading, spacing: 0) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 42, height: 42)
-                        .background(Circle().fill(Color.white.opacity(0.22)))
+                Spacer(minLength: 6)
 
-                    Spacer(minLength: 8)
+                Text(title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .lineLimit(2)
 
-                    Text(title)
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(subtitle)
-                        .font(.footnote)
-                        .foregroundStyle(Color.white.opacity(0.92))
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
-            .frame(height: 140)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 135)
+            .padding(15)
+            .foregroundStyle(.primary)
+            .background(HomeTintedCardSurface(
+                tint: colors.first ?? .blue,
+                radius: 20,
+                strength: 1.05
+            ))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NikaidoPressCardStyle())
     }
 }
 
-// MARK: - Partículas de la barra de Vault
+// MARK: - Superficies de tarjetas adaptativas (sin cambiar el tema del sistema)
 
-private struct HomeVaultSparkles: View {
-    private struct Particle {
-        let y: CGFloat
-        let radius: CGFloat
-        let dx: CGFloat
-        let dy: CGFloat
-        let delay: Double
-        let duration: Double
-    }
+/// El fondo usa los colores dinámicos de iOS, no un blanco/negro fijo.
+/// El tinte se ajusta para conservar texto legible en ambos esquemas.
+private struct HomeTintedCardSurface: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    private let particles: [Particle] = [
-        Particle(y: 0.20, radius: 3.5, dx: 16, dy: -14, delay: 0.0, duration: 2.6),
-        Particle(y: 0.42, radius: 5.0, dx: 18, dy: 4, delay: 0.5, duration: 2.8),
-        Particle(y: 0.68, radius: 3.0, dx: 14, dy: 16, delay: 1.0, duration: 2.4),
-        Particle(y: 0.30, radius: 2.5, dx: 17, dy: -6, delay: 1.4, duration: 3.0),
-        Particle(y: 0.55, radius: 4.0, dx: 16, dy: 12, delay: 1.9, duration: 2.7),
-        Particle(y: 0.12, radius: 2.5, dx: 12, dy: -10, delay: 2.2, duration: 2.5)
-    ]
+    let tint: Color
+    var radius: CGFloat = 20
+    var strength: Double = 1.0
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            Canvas { context, size in
-                let time = timeline.date.timeIntervalSinceReferenceDate
+        let dark = scheme == .dark
+        // Dos tonos de la misma familia, también para el acento personalizado.
+        let shadowTone = tint.nikaidoDarkened(0.74)
+        let primaryOpacity = (dark ? 0.18 : 0.12) * strength
+        let shadowOpacity = (dark ? 0.105 : 0.065) * strength
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
-                for particle in particles {
-                    let raw = (time + particle.delay) / particle.duration
-                    let phase = CGFloat(raw - raw.rounded(.down))
-                    let eased = 1 - (1 - phase) * (1 - phase)
-                    let x = 42 + particle.dx * eased
-                    let y = size.height * particle.y + particle.dy * eased
-                    let radius = particle.radius * (1 - 0.7 * phase)
-                    let alpha = Double(sin(phase * .pi)) * 0.95
-
-                    let rect = CGRect(
-                        x: x - radius,
-                        y: y - radius,
-                        width: radius * 2,
-                        height: radius * 2
+        shape
+            .fill(Color(uiColor: .secondarySystemBackground))
+            .overlay {
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            tint.opacity(primaryOpacity),
+                            shadowTone.opacity(shadowOpacity)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-
-                    context.fill(
-                        Path(ellipseIn: rect),
-                        with: .color(Color.white.opacity(alpha))
-                    )
-                }
+                )
             }
-        }
+            .overlay {
+                shape.strokeBorder(
+                    tint.opacity(dark ? 0.22 : 0.15),
+                    lineWidth: 0.8
+                )
+            }
+            .shadow(
+                color: reduceTransparency ? .clear
+                    : shadowTone.opacity(dark ? 0.08 : 0.045),
+                radius: 7,
+                y: 3
+            )
     }
 }
+
+/// Acceso rápido sin filas planas: una cápsula de icono y un fondo teñido.
+/// La etiqueta siempre usa los colores dinámicos del sistema.
+private struct HomeQuickAccessRow: View {
+    let title: String
+    let symbol: String
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 39, height: 39)
+                .background(tint.opacity(0.15),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 13)
+        .frame(minHeight: 60)
+        .background(HomeTintedCardSurface(tint: tint, radius: 16, strength: 0.72))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+// MARK: - Luz suave, contenida dentro de la tarjeta
 
 // MARK: - Recorrido para añadir carpetas
 
@@ -1026,7 +1186,7 @@ struct HomeAllFoldersView: View {
             case .all: return "Todas"
             case .iCloud: return "iCloud"
             case .iPhone: return "iPhone"
-            case .nikaview: return "NikaView"
+            case .nikaview: return "Takopi"
             }
         }
     }
@@ -1188,5 +1348,33 @@ struct HomeAllFoldersView: View {
                     $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending
                 }
         }.value
+    }
+}
+
+
+// Las secciones llegan en secuencia sin retener vistas privadas en pantalla.
+private struct NikaidoHomeEntrance: ViewModifier {
+    let visible: Bool
+    let enabled: Bool
+    let delay: Double
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(!enabled || visible ? 1 : 0)
+            .offset(y: !enabled || visible ? 0 : 12)
+            .animation(
+                enabled ? .easeOut(duration: 0.36).delay(delay) : nil,
+                value: visible
+            )
+    }
+}
+
+private extension View {
+    func nikaidoHomeEntrance(
+        _ visible: Bool,
+        enabled: Bool,
+        delay: Double
+    ) -> some View {
+        modifier(NikaidoHomeEntrance(visible: visible, enabled: enabled, delay: delay))
     }
 }

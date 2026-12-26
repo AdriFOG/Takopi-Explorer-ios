@@ -10,6 +10,7 @@ private enum AppMode {
 
 struct ContentView: View {
     @EnvironmentObject private var vault: VaultSession
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var privateVault = PrivateVaultSession()
     @StateObject private var locations = SecurityScopedFolderStore()
 
@@ -26,8 +27,23 @@ struct ContentView: View {
     @State private var showScreenshotWarning = false
     @State private var zipOperationID = UUID()
     @State private var selectedItem: VaultItem?
+    @State private var pendingIncomingURL: URL?
+    @State private var showIncomingChooser = false
+    @State private var incomingNotice: String?
+    @State private var incomingImportBusy = false
     @State private var showHidden = false
     @State private var search = ""
+
+    /// Anima vistas públicas. Cerrar la bóveda no retiene cuadros con datos privados.
+    private func navigate(_ target: AppMode, animated: Bool = true) {
+        if animated && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+            withAnimation(.easeInOut(duration: 0.24)) {
+                mode = target
+            }
+        } else {
+            mode = target
+        }
+    }
 
     private var visibleItems: [VaultItem] {
         vault.items.filter { item in
@@ -45,12 +61,13 @@ struct ContentView: View {
                         locations: locations,
                         onOpenExplorer: { kind in
                             launchRequest = ExplorerLaunchRequest(kind: kind)
-                            mode = .explorer
+                            navigate(.explorer)
                         },
                         onOpenVault: {
-                            mode = .privateVault
+                            navigate(.privateVault)
                         }
                     )
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
 
                 case .explorer:
                     ExplorerView(
@@ -58,28 +75,31 @@ struct ContentView: View {
                         launchRequest: launchRequest,
                         onOpenHome: {
                             launchRequest = nil
-                            mode = .home
+                            navigate(.home)
                         },
                         onOpenVault: {
                             launchRequest = nil
-                            mode = .privateVault
+                            navigate(.privateVault)
                         },
                         onOpenSecReader: {
                             launchRequest = nil
-                            mode = .secReader
+                            navigate(.secReader)
                         }
                     )
                     .environmentObject(privateVault)
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
 
                 case .privateVault:
                     PrivateVaultView {
                         privateVault.lock()
-                        mode = .home
+                        navigate(.home, animated: false)
                     }
                     .environmentObject(privateVault)
+                    .transition(.opacity)
 
                 case .secReader:
                     secReaderScreen
+                        .transition(.opacity)
                 }
             }
         }
@@ -102,6 +122,40 @@ struct ContentView: View {
             MediaViewer(item: item)
                 .environmentObject(vault)
         }
+        .onOpenURL { url in
+            // LaunchServices can open a document in a signed standalone app.
+            // A LiveContainer guest may not be registered as a system share target.
+            guard url.isFileURL else { return }
+            pendingIncomingURL = url
+            showIncomingChooser = true
+        }
+        .confirmationDialog(
+            "Importar documento a Takopi",
+            isPresented: $showIncomingChooser,
+            titleVisibility: .visible
+        ) {
+            Button("Guardar en Takopi Files") {
+                importIncomingDocument(intoVault: false)
+            }
+            if privateVault.isUnlocked {
+                Button("Guardar cifrado en la bóveda") {
+                    importIncomingDocument(intoVault: true)
+                }
+            }
+            Button("Cancelar", role: .cancel) { pendingIncomingURL = nil }
+        } message: {
+            Text(privateVault.isUnlocked
+                 ? "Elige dónde guardar una copia. Nunca se eliminará el archivo compartido."
+                 : "Para guardar directamente en la bóveda, ábrela primero. Este documento puede importarse a Archivos sin desbloquearla.")
+        }
+        .alert("Importación de archivos", isPresented: Binding(
+            get: { incomingNotice != nil },
+            set: { if !$0 { incomingNotice = nil } }
+        )) {
+            Button("Entendido", role: .cancel) { incomingNotice = nil }
+        } message: {
+            Text(incomingNotice ?? "")
+        }
         .onAppear {
             if PrivacyShield.isScreenCaptureActive() {
                 PrivacyShield.show(
@@ -111,6 +165,13 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(
+            for: UIScene.willDeactivateNotification
+        )) { _ in
+            // Scene-level deactivation may precede the app-level notification
+            // when iOS starts preparing the switcher snapshot.
+            PrivacyShield.show()
+        }
+        .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.willResignActiveNotification
         )) { _ in
             // Cover immediately so app-switcher snapshots / transient system UI
@@ -118,6 +179,14 @@ struct ContentView: View {
             // permission prompts (notably Local Network on first LAN use) can make
             // the app temporarily inactive without actually backgrounding it.
             PrivacyShield.show()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataWillBecomeUnavailableNotification
+        )) { _ in
+            // The phone is locking. Do not keep plaintext, video decoders or
+            // network receive keys alive when protected storage becomes unavailable.
+            PrivacyShield.show()
+            lockForPrivacy()
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didEnterBackgroundNotification
@@ -170,14 +239,12 @@ struct ContentView: View {
             PrivacyShield.show(message: "Captura detectada")
             lockForPrivacy()
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                guard
-                    UIApplication.shared.applicationState == .active,
-                    !PrivacyShield.isScreenCaptureActive()
-                else {
-                    return
-                }
-
+            // Screenshot notifications arrive AFTER iOS has already saved the
+            // image. We cannot stop that screenshot with a public API.
+            // Never wait an arbitrary 600 ms before updating the locked UI.
+            DispatchQueue.main.async {
+                guard UIApplication.shared.applicationState == .active,
+                      !PrivacyShield.isScreenCaptureActive() else { return }
                 PrivacyShield.hide()
                 showScreenshotWarning = true
             }
@@ -187,9 +254,49 @@ struct ContentView: View {
         } message: {
             Text(
                 "iOS avisa a la app después de hacer una captura. "
-                + "Nikaido Explorer bloqueó las bóvedas inmediatamente, pero no puede "
+                + "Takopi Explorer bloqueó las bóvedas inmediatamente, pero no puede "
                 + "borrar una captura que el sistema ya guardó."
             )
+        }
+    }
+
+    @MainActor
+    private func importIncomingDocument(intoVault: Bool) {
+        guard !incomingImportBusy, let source = pendingIncomingURL else { return }
+        pendingIncomingURL = nil
+        incomingImportBusy = true
+        Task { @MainActor in
+            defer { incomingImportBusy = false }
+            let scoped = source.startAccessingSecurityScopedResource()
+            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            do {
+                if intoVault {
+                    guard privateVault.isUnlocked else {
+                        incomingNotice = "Desbloquea la bóveda y vuelve a compartir el documento."
+                        return
+                    }
+                    privateVault.errorMessage = nil
+                    await privateVault.importFiles(urls: [source], parentID: nil)
+                    guard privateVault.errorMessage == nil else {
+                        throw NSError(domain: "NikaView.Import", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: privateVault.errorMessage ?? "No se pudo cifrar"])
+                    }
+                    incomingNotice = "Archivo importado y cifrado en la bóveda."
+                } else {
+                    guard let location = locations.localLocation else {
+                        incomingNotice = "No hay almacenamiento local disponible."
+                        return
+                    }
+                    try await ExplorerFileEngine.importFile(
+                        from: source,
+                        into: location.rootURL,
+                        root: location.rootURL
+                    )
+                    incomingNotice = "Documento copiado a Takopi Files."
+                }
+            } catch {
+                incomingNotice = "No se pudo importar: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -275,21 +382,21 @@ struct ContentView: View {
                 .font(.system(size: 68))
                 .foregroundStyle(.secondary)
 
-            Text("Nikaido Explorer")
+            Text("Takopi Explorer")
                 .font(.largeTitle.bold())
 
-            Text("Privacidad, multimedia y Nikaido Vault")
+            Text("Privacidad, multimedia y Takopi Vault")
                 .foregroundStyle(.secondary)
 
             Button {
-                mode = .privateVault
+                navigate(.privateVault)
             } label: {
                 HStack {
                     Image(systemName: "externaldrive.badge.lock")
                         .font(.title2)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Nikaido Vault")
+                        Text("Takopi Vault")
                             .font(.headline)
 
                         Text("Espacio propio cifrado dentro de la app")
@@ -307,7 +414,7 @@ struct ContentView: View {
             .padding(.horizontal)
 
             Button {
-                mode = .secReader
+                navigate(.secReader)
             } label: {
                 HStack {
                     Image(systemName: "folder.badge.gearshape")
@@ -357,7 +464,7 @@ struct ContentView: View {
             HStack {
                 Button {
                     cleanupZipExtraction(clearVault: true)
-                    mode = .explorer
+                    navigate(.explorer)
                 } label: {
                     Label("Explorer", systemImage: "chevron.left")
                 }
@@ -409,8 +516,8 @@ struct ContentView: View {
 
                 if selectedZipSourceURL != nil {
                     Text(
-                        "Para guardar colecciones grandes en Nikaido Vault sin duplicar "
-                        + "12–24 GB temporales, usa Nikaido Vault → Wi‑Fi → Recibir .sec "
+                        "Para guardar colecciones grandes en Takopi Vault sin duplicar "
+                        + "12–24 GB temporales, usa Takopi Vault → Wi‑Fi → Recibir .sec "
                         + "desde PC. Nikaido Link guarda solo los archivos .sec cifrados."
                     )
                     .font(.caption)
@@ -436,7 +543,7 @@ struct ContentView: View {
             .buttonStyle(.bordered)
 
             Text(
-                "El ZIP puede contener otras carpetas: Nikaido Explorer busca automáticamente "
+                "El ZIP puede contener otras carpetas: Takopi Explorer busca automáticamente "
                 + "la mejor carpeta .sec y extrae únicamente ese subárbol. "
                 + "La selección directa de carpetas se conserva como alternativa."
             )
@@ -485,7 +592,7 @@ struct ContentView: View {
                 Button {
                     cleanupZipExtraction(clearVault: true)
                     selectedItem = nil
-                    mode = .explorer
+                    navigate(.explorer)
                 } label: {
                     Image(systemName: "house")
                 }
