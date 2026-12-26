@@ -23,8 +23,8 @@ def fail(message):
     print("NIKAIDO RELIABILITY GUARD: FAIL -", message)
     raise SystemExit(1)
 
-if "<string>Takopi Explorer</string>" not in info:
-    fail("CFBundleDisplayName no es Takopi Explorer")
+if "<string>BloomExplorer</string>" not in info:
+    fail("CFBundleDisplayName no es BloomExplorer")
 
 if "PRODUCT_BUNDLE_IDENTIFIER = com.teamnikaido.solidsecviewer;" not in pbx:
     fail("Bundle ID cambió; se perdería continuidad del data container")

@@ -15,7 +15,7 @@ checks = {
     "feature mark exists": "struct NikaidoFeatureMark: View" in theme,
     "vault mark is separate": "struct NikaidoVaultMark: View" in theme,
     "reduce motion respected by press effect": "struct NikaidoPressCardStyle" in theme and "reduceMotion ? 1" in theme,
-    "branding appears in header": "TakopiOctopusMark()" in home and 'Text("Takopi Explorer")' in home,
+    "branding appears in header": "TakopiOctopusMark()" in home and 'Text("BloomExplorer")' in home,
     "file icon refreshed": 'systemName: "folder.fill"' in home,
     "vault animated glow": "HomeTintedCardSurface(" in home and "HomeVaultGlow" not in home,
     "N logo greeting retained": "await playLogoHop()" in home and 'Text("¡Hazme click!")' in home,
@@ -30,7 +30,7 @@ checks = {
     "screen switching animated": "withAnimation(.easeInOut(duration: 0.24))" in content and ".transition(" in content,
     "vault exit is not animated": "privateVault.lock()\n                        navigate(.home, animated: false)" in content,
     "screens still accessible": "onOpenExplorer: { kind in" in content and "onOpenVault: {" in content,
-    "build version updated": pbx.count("MARKETING_VERSION = 0.12.22;") == 2 and pbx.count("CURRENT_PROJECT_VERSION = 60;") == 2,
+    "build version updated": pbx.count("MARKETING_VERSION = 0.12.23;") == 2 and pbx.count("CURRENT_PROJECT_VERSION = 61;") == 2,
 }
 
 for label, passed in checks.items():

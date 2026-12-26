@@ -254,7 +254,7 @@ struct ContentView: View {
         } message: {
             Text(
                 "iOS avisa a la app después de hacer una captura. "
-                + "Takopi Explorer bloqueó las bóvedas inmediatamente, pero no puede "
+                + "BloomExplorer bloqueó las bóvedas inmediatamente, pero no puede "
                 + "borrar una captura que el sistema ya guardó."
             )
         }
@@ -382,7 +382,7 @@ struct ContentView: View {
                 .font(.system(size: 68))
                 .foregroundStyle(.secondary)
 
-            Text("Takopi Explorer")
+            Text("BloomExplorer")
                 .font(.largeTitle.bold())
 
             Text("Privacidad, multimedia y Takopi Vault")
@@ -543,7 +543,7 @@ struct ContentView: View {
             .buttonStyle(.bordered)
 
             Text(
-                "El ZIP puede contener otras carpetas: Takopi Explorer busca automáticamente "
+                "El ZIP puede contener otras carpetas: BloomExplorer busca automáticamente "
                 + "la mejor carpeta .sec y extrae únicamente ese subárbol. "
                 + "La selección directa de carpetas se conserva como alternativa."
             )

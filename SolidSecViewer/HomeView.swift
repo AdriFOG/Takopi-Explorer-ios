@@ -110,7 +110,7 @@ enum HomeTourSource: String, Identifiable {
     var intro: String {
         switch self {
         case .iCloud:
-            return "Takopi Explorer solo puede abrir las carpetas que tú elijas. Te guiamos en tres pasos."
+            return "BloomExplorer solo puede abrir las carpetas que tú elijas. Te guiamos en tres pasos."
         case .iPhone:
             return "Solo se pueden añadir carpetas que tú elijas en Archivos. Las del sistema y las de otras apps no están permitidas."
         }
@@ -402,7 +402,7 @@ struct HomeView: View {
             .zIndex(1)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Takopi Explorer")
+                Text("BloomExplorer")
                     .font(.system(size: 25, weight: .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)

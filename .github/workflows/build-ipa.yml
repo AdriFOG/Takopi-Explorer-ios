@@ -112,6 +112,8 @@ jobs:
           build/pc-selftest-venv/bin/python -m pip install -r tools/LANTransfer/requirements.txt
           build/pc-selftest-venv/bin/python scripts/ci/test_pc_sender.py \
             2>&1 | tee build/pc-selftest.log
+          build/pc-selftest-venv/bin/python scripts/ci/test_remote_sec_tls.py \
+            2>&1 | tee -a build/pc-selftest.log
 
       - name: Build arm64 iPhone app
         id: iosbuild
